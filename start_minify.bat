@@ -2,6 +2,7 @@
 rem Mini-fy launcher.   start_minify.bat            -> run silently
 rem                     start_minify.bat debug      -> run with a visible console (for troubleshooting)
 rem                     start_minify.bat shortcut   -> put a Mini-fy shortcut with the logo on your desktop
+rem                     start_minify.bat --date=2026-12-24T18:30:00   -> preview the Christmas Eve scene (any extra args go to mini_fy.py)
 cd /d "%~dp0"
 
 py -3.12 --version >nul 2>&1
@@ -32,12 +33,12 @@ if errorlevel 1 (
 
 if /i "%~1"=="debug" goto debug
 if /i "%~1"=="shortcut" goto shortcut
-start "" ".venv\Scripts\pythonw.exe" mini_fy.py
+start "" ".venv\Scripts\pythonw.exe" mini_fy.py %*
 exit /b
 
 :debug
 echo Running Mini-fy with a visible console. Close this window to quit.
-".venv\Scripts\python.exe" mini_fy.py
+".venv\Scripts\python.exe" mini_fy.py %2 %3 %4
 echo.
 echo Exit code: %errorlevel%
 pause
