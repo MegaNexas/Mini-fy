@@ -3,7 +3,7 @@ import json
 import os
 
 APP_NAME = "Mini-fy"
-VERSION = "1.0.1"
+VERSION = "1.0.02"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # project root
 ENTRY = os.path.join(BASE_DIR, "mini_fy.py")

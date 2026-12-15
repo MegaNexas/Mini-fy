@@ -50,6 +50,27 @@ def spotify_running():
         return False
 
 
+def open_spotify():
+    """Bring the Spotify app to the front, or start it if it's closed. The spotify: link is registered by the
+    classic installer AND the Microsoft Store version, so it works for both and also restores a minimized window.
+    Falls back to the classic exe if the link isn't registered. Returns False if nothing could be launched."""
+    if not WIN:
+        return False
+    try:
+        os.startfile("spotify:")
+        return True
+    except Exception:
+        pass
+    exe = os.path.join(os.environ.get("APPDATA", ""), "Spotify", "Spotify.exe")
+    try:
+        if os.path.exists(exe):
+            os.startfile(exe)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def autostart_enabled():
     """Is there a Run-key entry for us? (HKCU, no admin needed)"""
     try:

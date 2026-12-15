@@ -15,17 +15,13 @@ No API keys. No login. Synced lyrics included.</p>
 </p>
 
 <p align="center">
-  <video src="assets/showcase/Mini-fy-2.mp4" poster="assets/showcase/Mini-fy-2-poster.jpg" controls muted loop playsinline width="720">
-    <a href="assets/showcase/Mini-fy-2.mp4"><img src="assets/showcase/Mini-fy-2-poster.jpg" width="720" alt="Mini-fy in the Christmas Holiday Design (click to watch the video)"></a>
-  </video>
-  <br><sub><b>Christmas Holiday Design</b>: synced lyrics, candy-cane progress bar and the countdown to Christmas</sub>
+  <a href="assets/showcase/Mini-fy-2.mp4"><img src="assets/showcase/Mini-fy-2.gif" width="460" alt="Mini-fy in the Christmas Holiday Design"></a>
+  <br><sub><b>Christmas Holiday Design</b>: synced lyrics, candy-cane progress bar and the countdown to Christmas (<a href="assets/showcase/Mini-fy-2.mp4">full-quality video</a>)</sub>
 </p>
 
 <p align="center">
-  <video src="assets/showcase/Mini-fy-3.mp4" poster="assets/showcase/Mini-fy-3-poster.jpg" controls muted loop playsinline width="720">
-    <a href="assets/showcase/Mini-fy-3.mp4"><img src="assets/showcase/Mini-fy-3-poster.jpg" width="720" alt="Mini-fy floating above a Word document (click to watch the video)"></a>
-  </video>
-  <br><sub><b>Always on top</b>: the panel floats above your other apps (here a Word document) while you keep working</sub>
+  <a href="assets/showcase/Mini-fy-3.mp4"><img src="assets/showcase/Mini-fy-3.gif" width="720" alt="Mini-fy floating above a Word document"></a>
+  <br><sub><b>Always on top</b>: the panel floats above your other apps (here a Word document) while you keep working (<a href="assets/showcase/Mini-fy-3.mp4">full-quality video</a>)</sub>
 </p>
 
 ## Features

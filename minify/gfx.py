@@ -1,7 +1,7 @@
 """Shared drawing bits: palette, per-design layout, fonts and tiny paint helpers."""
 import math
 import os
-from datetime import date
+from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import Qt, QPointF, QRectF
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontDatabase, QPainterPath, QPen, QPolygonF, QRadialGradient
@@ -117,10 +117,32 @@ def glow(p, c, r, color, a):
 def poly(*pts): return QPolygonF([QPointF(x, y) for x, y in pts])
 
 
+# --- The clock. Everything Christmas reads the time through clock_now() so `--date=...` can fake it for previews
+CLOCK_HOURS = 48          # inside the last 48h before Dec 25 00:00 the gift tag shows a live HH:MM:SS instead of "N DAYS"
+_clock_shift = timedelta(0)
+
+
+def set_fake_now(dt):
+    """Pretend it is `dt` right now. The fake clock keeps ticking, so the seconds still count down."""
+    global _clock_shift
+    _clock_shift = dt - datetime.now()
+
+
+def clock_now():
+    return datetime.now() + _clock_shift
+
+
 def days_to_xmas():
-    """Days until Dec 25 of THIS year, negative after Christmas (scene switches to 'happy holidays')."""
-    today = date.today()
+    """Days until Dec 25 of THIS year, negative after Christmas (scene switches to 'happy holidays').
+    Exactly 1 = Dec 24 = Christmas Eve, that's what turns the grand Eve scene on."""
+    today = clock_now().date()
     return (date(today.year, 12, 25) - today).days
+
+
+def secs_to_xmas():
+    """Seconds until Dec 25 00:00 (local time). Negative once Christmas Day has started."""
+    n = clock_now()
+    return (datetime(n.year, 12, 25) - n).total_seconds()
 
 
 def star_poly(cx, cy, ro, ri, n=5):

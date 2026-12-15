@@ -9,11 +9,17 @@ from PyQt6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage, QPainterP
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from .config import APP_NAME, LOGO, load_cfg, save_cfg
-from .gfx import GOLD, GREEN, H, LAYOUT, M, NEUTRAL, RED, W, clamp, days_to_xmas, font, mix
+from .gfx import (CLOCK_HOURS, GOLD, GREEN, H, LAYOUT, M, NEUTRAL, RED, W, clamp, days_to_xmas, font, mix,
+                  secs_to_xmas)
 from .paint import Painter
-from .winutil import autostart_enabled, autostart_set, set_topmost
+from .winutil import autostart_enabled, autostart_set, open_spotify, set_topmost
 
 DESIGN_NAMES = {"regular": "2K Player Design", "christmas": "Christmas Holiday Design"}
+
+HOLD_MS = 600            # hold the left button this long on empty space -> open Spotify
+HOLD_SLOP = 14           # ...unless the pointer wanders more than this many px (then it's a drag, not a hold)
+SNOW_FLAKES, EVE_FLAKES = 75, 190    # 75 is plenty on a normal day, Christmas Eve gets the blizzard
+FLY_EVERY, FLY_SECS = 24.0, 6.5      # Eve only: Santa's team crosses the card for FLY_SECS every FLY_EVERY seconds
 
 
 class Overlay(Painter, QWidget):
@@ -57,8 +63,11 @@ class Overlay(Painter, QWidget):
         self.level = 0.0; self.level_t = 0.0               # live audio level, 0..1 after dB scaling
 
         # --- countdown scene (Christmas design only)
-        self.xmas_days = days_to_xmas(); self._xmas_chk = 0.0
+        self.xmas_days = days_to_xmas(); self.xmas_secs = secs_to_xmas(); self._xmas_chk = 0.0
         self.sled_p = 0.0; self.trail = []
+        self.sky_trail = []                                # Eve: sparkles behind Santa's fly-by (drawn behind the UI)
+        self.stars = [[random.uniform(6, W - 6), random.uniform(18, 250), random.uniform(0.5, 1.5),
+                       random.uniform(0, 6.28), random.uniform(0.8, 2.6)] for _ in range(46)]   # Eve night sky, built ONCE
 
         # --- animation values, each one eased towards its target in tick()
         self.t = 0.0; self.last = time.perf_counter(); self.track_t0 = 0.0
@@ -67,8 +76,12 @@ class Overlay(Painter, QWidget):
         self._apply_layout()
         self.hv = dict.fromkeys(self.btns, 0.0); self.pr = dict.fromkeys(self.btns, 0.0)   # hover / pressed per button
         self.hover_name = None; self.pressed = None; self.mouse = None
-        self.ripples = []
-        self.flakes = [self._new_flake(True) for _ in range(75)]      # 75 is plenty, more just costs CPU
+        self.ripples = []                                  # ripples on the buttons: [centre, progress]
+        self.taps = []                                     # ripples on empty space: [pos, progress, size scale]
+        self.hold_pos = None                               # where the left button went down on empty space (hold-to-open-Spotify)
+        self.hold_timer = QTimer(self); self.hold_timer.setSingleShot(True); self.hold_timer.setInterval(HOLD_MS)
+        self.hold_timer.timeout.connect(self._hold_fired)
+        self.flakes = [self._new_flake(True) for _ in range(self._flake_goal())]    # more than 75 costs CPU, so only on Eve
         self.cap = self._make_cap()
 
         self._build_menu()
@@ -85,6 +98,16 @@ class Overlay(Painter, QWidget):
 
     @property
     def is_xmas(self): return self.design == "christmas"
+
+    @property
+    def is_eve(self): return self.is_xmas and self.xmas_days == 1          # Dec 24 = Christmas Eve, the grand scene
+
+    @property
+    def clock_mode(self):
+        """Last CLOCK_HOURS before Christmas: the gift tag counts down HH:MM:SS instead of showing days."""
+        return self.is_xmas and 0 < self.xmas_secs <= CLOCK_HOURS * 3600
+
+    def _flake_goal(self): return EVE_FLAKES if self.is_eve else SNOW_FLAKES
 
     # ---------------------------------------------------------------- Setup
     def _build_menu(self):
@@ -143,12 +166,13 @@ class Overlay(Painter, QWidget):
         self.art_anim = self.text_anim = 0.0               # replay the pop-in so the switch doesn't look like a glitch
         self.bg_fade = 1.0; self.bg_prev = None
 
-    @staticmethod
-    def _new_flake(anywhere=False):
-        """[x, y, radius, fall speed, phase, sway freq, alpha, rotation, rot speed]. anywhere=True spreads them over the card."""
-        r = random.choice((1.2, 1.5, 1.8, 2.2, 2.8, 3.6, 4.4))
+    def _new_flake(self, anywhere=False):
+        """[x, y, radius, fall speed, phase, sway freq, alpha, rotation, rot speed]. anywhere=True spreads them over the card.
+        On Christmas Eve the pool also has big fluffy flakes and everything falls a bit faster."""
+        eve = self.is_eve
+        r = random.choice((1.2, 1.5, 1.8, 2.2, 2.8, 3.6, 4.4) + ((4.8, 5.4) if eve else ()))
         return [random.uniform(0, W), random.uniform(0, H) if anywhere else -8, r,
-                random.uniform(16, 34) * (0.55 + r / 5), random.uniform(0, 6.28), random.uniform(0.6, 1.6),
+                random.uniform(16, 34) * (0.55 + r / 5) * (1.25 if eve else 1), random.uniform(0, 6.28), random.uniform(0.6, 1.6),
                 random.randint(120, 230), random.uniform(0, 6.28), random.uniform(-1, 1)]
 
     @staticmethod
@@ -339,6 +363,8 @@ class Overlay(Painter, QWidget):
     def sled_target(self):
         """Where the sleigh should be on its route (0..1) for today's date."""
         d = self.xmas_days
+        if self.clock_mode:                                # same value as the day formula at midnight, but creeps along with the clock
+            return clamp((24 - self.xmas_secs / 86400.0) / 24.0)
         return 0.0 if d > 24 else (1.0 if d <= 0 else (24 - d) / 24.0)
 
     def tick(self):
@@ -383,13 +409,17 @@ class Overlay(Painter, QWidget):
         if self.is_xmas: self._tick_xmas(dt, now, k)
         for r in self.ripples: r[1] += dt * 1.8
         self.ripples = [r for r in self.ripples if r[1] < 1]
+        for r in self.taps: r[1] += dt * 1.5               # ~0.7s from click to gone
+        self.taps = [r for r in self.taps if r[1] < 1]
         self._update_cursor()
         self.update()
 
     def _tick_xmas(self, dt, now, k):
-        """Christmas only (skipped on 2K Player to save CPU): date check, sleigh flight, sparkle trail, snow."""
-        if now - self._xmas_chk > 1.0:
-            self._xmas_chk = now; self.xmas_days = days_to_xmas()
+        """Christmas only (skipped on 2K Player to save CPU): date check, sleigh flight, sparkle trail, snow.
+        Christmas Eve adds the blizzard + Santa's fly-by."""
+        # date check: once a second normally, 10x a second in the last 48h so the clock digits flip on time
+        if now - self._xmas_chk > (0.1 if 0 < self.xmas_days <= 2 else 1.0):
+            self._xmas_chk = now; self.xmas_days = days_to_xmas(); self.xmas_secs = secs_to_xmas()
         gap = self.sled_target() - self.sled_p
         self.sled_p += gap * k(1.3)
         if self.xmas_days >= 0:
@@ -398,11 +428,21 @@ class Overlay(Painter, QWidget):
                 self.trail.append([sx - 8, sy - 3, random.uniform(-26, -8), random.uniform(-8, 12), 0.0,
                                    random.uniform(0.6, 1.3), random.uniform(1.2, 2.6),
                                    random.choice((GOLD, QColor(255, 255, 255), GOLD, GREEN))])
-        for tr in self.trail:                              # [x, y, vx, vy, age, life, size, colour]
-            tr[4] += dt; tr[0] += tr[2] * dt; tr[1] += tr[3] * dt; tr[3] += 14 * dt
-        self.trail = [tr for tr in self.trail if tr[4] < tr[5]][-60:]
+        self._step_sparks(self.trail, dt, 80)
+        if self.is_eve:
+            fly = self.fly_pt()
+            if fly and random.random() < dt * 90:          # sparkle dust falling off the team (behind the UI)
+                fx, fy, _ = fly
+                self.sky_trail.append([fx - 26 + random.uniform(-4, 4), fy + random.uniform(-4, 6), random.uniform(-30, -10),
+                                       random.uniform(-6, 16), 0.0, random.uniform(0.7, 1.5), random.uniform(1.2, 2.8),
+                                       random.choice((GOLD, QColor(255, 255, 255), GOLD, RED, GREEN))])
+        self._step_sparks(self.sky_trail, dt, 120)
         if not self.snow_on: return
+        goal = self._flake_goal()                          # Eve starts light and builds up into the blizzard, 3 new flakes per frame
+        if len(self.flakes) < goal: self.flakes += [self._new_flake() for _ in range(min(3, goal - len(self.flakes)))]
+        elif len(self.flakes) > goal: del self.flakes[goal:]
         wind = math.sin(self.t * 0.3) * 12                 # snow: sway + wind, flakes get shoved away from the mouse
+        if self.is_eve: wind = math.sin(self.t * 0.3) * 20 + math.sin(self.t * 0.9 + 1) * 9    # gusty
         for f in self.flakes:
             f[1] += f[3] * dt
             f[0] += (math.sin(self.t * f[5] + f[4]) * 14 + wind) * dt * (0.5 + f[2] / 4)
@@ -415,6 +455,22 @@ class Overlay(Painter, QWidget):
             if f[1] > H + 8: f[:] = self._new_flake()
             if f[0] < -10: f[0] = W + 10
             elif f[0] > W + 10: f[0] = -10
+
+    @staticmethod
+    def _step_sparks(lst, dt, cap):
+        """Sparkle particles [x, y, vx, vy, age, life, size, colour]: move, age, drop the dead ones, keep the newest `cap`."""
+        for tr in lst:
+            tr[4] += dt; tr[0] += tr[2] * dt; tr[1] += tr[3] * dt; tr[3] += 14 * dt
+        lst[:] = [tr for tr in lst if tr[4] < tr[5]][-cap:]
+
+    def fly_pt(self):
+        """Eve only: Santa's team crosses the card every FLY_EVERY s. Returns (x, y, angle) or None while it is off stage.
+        Climbs from lower-left to upper-right with a small bounce, angle = tangent of that path."""
+        ph = self.t % FLY_EVERY
+        if ph > FLY_SECS: return None
+        u = ph / FLY_SECS
+        dy = -58 + 81 * math.cos(u * 9); dx = W + 160
+        return -80 + dx * u, 108 - 58 * u + 9 * math.sin(u * 9), math.degrees(math.atan2(dy, dx))
 
     # ---------------------------------------------------------------- Input
     def _pt(self, e):
@@ -447,14 +503,31 @@ class Overlay(Painter, QWidget):
         if shape != self._cursor_shape:
             self._cursor_shape = shape; self.setCursor(shape)
 
+    def _tap(self, pt, scale=1.0):
+        """Ripple on empty space. Capped, so mashing the mouse can't pile up hundreds of them."""
+        self.taps = self.taps[-7:] + [[QPointF(pt), 0.0, scale]]
+
+    def _cancel_hold(self):
+        self.hold_timer.stop(); self.hold_pos = None
+
+    def _hold_fired(self):
+        """Left button held on empty space for HOLD_MS -> Spotify to the front (starts it if it's closed).
+        The bigger second ripple is the 'got it' feedback, Spotify can take a second to show up."""
+        if self.hold_pos is None: return
+        self._tap(self.hold_pos, 1.7); self.hold_pos = None
+        open_spotify()
+
     def mouseMoveEvent(self, e):
         self.mouse = self._pt(e); self.hover_name = self._hit(self.mouse)
+        if self.hold_pos is not None and math.hypot(self.mouse.x() - self.hold_pos.x(), self.mouse.y() - self.hold_pos.y()) > HOLD_SLOP:
+            self._cancel_hold()                            # moved too far, that's a drag not a hold
         if self.dragging: self.ppos = self._prog_value(self.mouse)
         if self.vol_drag: self.set_volume(self._dial_value(self.mouse))
         self._update_cursor()
 
     def leaveEvent(self, e):
         self.mouse = self.hover_name = None
+        self._cancel_hold()
         self._update_cursor()
 
     def mouseDoubleClickEvent(self, e):
@@ -462,7 +535,7 @@ class Overlay(Painter, QWidget):
         press, otherwise fast next/prev clicks would get eaten."""
         pt = self._pt(e)
         if e.button() == Qt.MouseButton.LeftButton and not (self._hit(pt) or self._in_prog(pt) or self._on_dial(pt)):
-            self.set_side()
+            self._tap(pt); self.set_side()                 # no hold timer here: the panel is about to slide away
         else:
             self.mousePressEvent(e)
 
@@ -475,12 +548,15 @@ class Overlay(Painter, QWidget):
             else: self.vol_drag = True; self.set_volume(self._dial_value(pt))
         elif n:
             self.pressed = n; self.ripples.append([QPointF(self.btns[n][0]), 0.0])
-        elif self._in_prog(pt) and self.dur > 0:
-            self.dragging = True; self.ppos = self._prog_value(pt)
+        elif self._in_prog(pt):
+            if self.dur > 0: self.dragging = True; self.ppos = self._prog_value(pt)
+        else:                                              # EMPTY space: ripple, and start the 'hold to open Spotify' timer
+            self._tap(pt); self.hold_pos = QPointF(pt); self.hold_timer.start()
 
     def mouseReleaseEvent(self, e):
         """Buttons fire on RELEASE, and only if the pointer is still on the same button."""
         if e.button() != Qt.MouseButton.LeftButton: return
+        self._cancel_hold()                                # let go before HOLD_MS = just a click
         pt = self._pt(e)
         if self.vol_drag:
             self.vol_drag = False; return

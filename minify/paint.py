@@ -2,15 +2,17 @@
 Two designs share the same pieces: 'christmas' (Christmas Holiday Design) and 'regular' (2K Player Design)."""
 import math
 
-from PyQt6.QtCore import QPointF, QRectF
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (QBrush, QColor, QConicalGradient, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
-                         QRadialGradient)
+                         QPixmap, QRadialGradient)
 
 from .gfx import (ARC_A, ARC_X0, ARC_X1, ARC_Y, CENTER, CLIP, GOLD, GREEN, H, LEFT, M, NOBRUSH, NOPEN, RED,
                   RIGHT, TREE_X, W, XMAS, clamp, draw_bell, ease_out_back, fill, fmt, font, glow, mix, pen,
                   poly, qc, star_poly, vol_waves, wh)
 
 SANTA_RED = QColor(204, 32, 48)
+CLOCK_TAG_X0, CLOCK_TAG_W = 196, 68                  # the gift tag when it shows HH:MM:SS (the days tag is 42 wide at x=198)
+CLOCK_TAG_X1 = CLOCK_TAG_X0 + CLOCK_TAG_W
 
 
 class Painter:
@@ -19,10 +21,12 @@ class Painter:
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing |
                          QPainter.RenderHint.SmoothPixmapTransform)
         ac = self.accent_cur
+        eve = self.is_eve
         breath = 0.5 + 0.5 * math.sin(self.t * 2.2) if self.playing else 0.25   # glow pulses while playing
+        glow_c = mix(ac, GOLD, 0.55) if eve else ac                              # Christmas Eve: warm golden halo
         p.setBrush(NOBRUSH)
         for i in range(1, 8):                                                    # outer glow, painted in the margin
-            p.setPen(pen(qc(ac, (34 - 4 * i) * (0.6 + 0.8 * breath)), 2))
+            p.setPen(pen(qc(glow_c, (34 - 4 * i) * (0.6 + 0.8 * breath) * (1.3 if eve else 1)), 2))
             p.drawRoundedRect(QRectF(M - i * 2, M - i * 2, W + 4 * i, H + 4 * i), 22 + 2 * i, 22 + 2 * i)
 
         p.translate(M, M)
@@ -32,27 +36,37 @@ class Painter:
         p.restore()
 
         p.setBrush(NOBRUSH)
-        if self.is_xmas:                                   # spinning red/gold/green border
-            cg = QConicalGradient(QPointF(W / 2, H / 2), (self.t * 45) % 360)
-            for pos, col in ((0, RED), (0.25, GOLD), (0.5, GREEN), (0.75, GOLD), (1, RED)):
-                cg.setColorAt(pos, qc(col, 210))
-            p.setPen(pen(QBrush(cg), 2)); p.drawRoundedRect(QRectF(1, 1, W - 2, H - 2), 21, 21)
+        if self.is_xmas:                                   # spinning red/gold/green border (Eve: thicker, more gold, white glints)
+            cg = QConicalGradient(QPointF(W / 2, H / 2), (self.t * (60 if eve else 45)) % 360)
+            stops = ((0, RED), (0.17, GOLD), (0.33, wh()), (0.5, GREEN), (0.67, GOLD), (0.83, wh()), (1, RED)) if eve \
+                else ((0, RED), (0.25, GOLD), (0.5, GREEN), (0.75, GOLD), (1, RED))
+            for pos, col in stops:
+                cg.setColorAt(pos, qc(col, 230 if eve else 210))
+            p.setPen(pen(QBrush(cg), 3 if eve else 2))
+            p.drawRoundedRect(QRectF(1.5, 1.5, W - 3, H - 3) if eve else QRectF(1, 1, W - 2, H - 2), 21, 21)
         else:
             p.setPen(pen(qc(ac.lighter(135), 95), 1.2)); p.drawRoundedRect(QRectF(0.6, 0.6, W - 1.2, H - 1.2), 21.4, 21.4)
 
     def _paint_christmas(self, p, card, ac, breath):
+        eve = self.is_eve
         bg = QLinearGradient(0, 0, 0, H)
-        bg.setColorAt(0, mix(QColor(14, 22, 30, 238), ac, 0.26))
-        bg.setColorAt(1, mix(QColor(9, 11, 17, 242), QColor(120, 16, 28, 242), 0.22))
+        if eve:                                            # Christmas Eve: deep midnight blue at the top, warm burgundy at the bottom
+            bg.setColorAt(0, mix(QColor(8, 14, 40, 244), ac, 0.14))
+            bg.setColorAt(0.55, QColor(24, 12, 38, 244)); bg.setColorAt(1, QColor(96, 14, 30, 246))
+        else:
+            bg.setColorAt(0, mix(QColor(14, 22, 30, 238), ac, 0.26))
+            bg.setColorAt(1, mix(QColor(9, 11, 17, 242), QColor(120, 16, 28, 242), 0.22))
         p.fillPath(card, bg)
         g = QRadialGradient(QPointF(66, 104), 190)
         g.setColorAt(0, qc(ac, 85 * (0.7 + 0.3 * breath))); g.setColorAt(1, qc(ac, 0))
         p.fillRect(QRectF(0, 0, W, H), g)
 
+        if eve: self.draw_eve_sky(p); self.draw_garland(p)
         self.draw_lights(p)
         if self.snow_on: self.draw_snow(p)
+        if eve: self.draw_drift(p)
         for draw in (self.draw_header, self.draw_art, self.draw_text, self.draw_eq, self.draw_xmas,
-                     self.draw_progress, self.draw_controls, self.draw_lyrics):
+                     self.draw_progress, self.draw_controls, self.draw_lyrics, self.draw_taps):
             draw(p)
         fill(p, QBrush(self._snow_cap_gradient())); p.drawPath(self.cap)         # snow cap on the top edge
 
@@ -80,7 +94,7 @@ class Painter:
         p.fillRect(QRectF(0, 0, W, H), g)
 
         for draw in (self.draw_header, self.draw_art, self.draw_text, self.draw_progress, self.draw_eq,
-                     self.draw_controls, self.draw_lyrics):
+                     self.draw_controls, self.draw_lyrics, self.draw_taps):
             draw(p)
 
     # ---------------------------------------------------------------- Shared pieces
@@ -100,6 +114,96 @@ class Painter:
             p.setBrush(QColor(30, 30, 30)); p.drawRect(QRectF(bx - 1.5, by, 3, 3))
             p.setBrush(mix(col.darker(160), col.lighter(130), tw)); p.drawEllipse(QPointF(bx, by + 7), 3.2, 4.2)
 
+    def draw_eve_sky(self, p):
+        """Christmas Eve backdrop, all BEHIND the UI: slow aurora glows, twinkling stars, a big soft moon and
+        Santa's team crossing every FLY_EVERY seconds (see fly_pt in overlay.py)."""
+        t = self.t
+        glow(p, QPointF(70 + 40 * math.sin(t * 0.22), 40), 170, GREEN, 40)
+        glow(p, QPointF(310 + 30 * math.sin(t * 0.17 + 2), 70), 150, GOLD, 34)
+        glow(p, QPointF(190 + 50 * math.sin(t * 0.13 + 4), H - 10), 200, RED, 52)
+        mc = QPointF(300, 64)                              # kept faint on purpose: the title text sits right on top of it
+        glow(p, mc, 58, QColor(205, 222, 255), 62)
+        fill(p, QColor(244, 246, 255, 78)); p.drawEllipse(mc, 17, 17)
+        fill(p, QColor(120, 140, 190, 40))
+        for dx, dy, r in ((-5, -4, 4.5), (4, 3, 3.2), (-2, 8, 2.4)): p.drawEllipse(QPointF(mc.x() + dx, mc.y() + dy), r, r)
+        for x, y, r, ph, sp in self.stars:
+            a = 55 + 120 * (0.5 + 0.5 * math.sin(t * sp + ph))
+            fill(p, wh(a)); p.drawEllipse(QPointF(x, y), r, r)
+            if r > 1.25:                                   # the bigger ones get a little cross sparkle
+                p.setPen(pen(wh(a * 0.55), 0.8))
+                p.drawLine(QPointF(x - r * 2.6, y), QPointF(x + r * 2.6, y)); p.drawLine(QPointF(x, y - r * 2.6), QPointF(x, y + r * 2.6))
+        self._draw_sparks(p, self.sky_trail)
+        fly = self.fly_pt()
+        if fly:
+            x, y, ang = fly
+            self._draw_sleigh(p, x, y, ang, True, deer=3, scale=1.55)
+
+    def draw_garland(self, p):
+        """Eve: the garland never moves, so it is painted once into a pixmap (at the screen's pixel ratio, so it stays sharp
+        on scaled displays) and then just blitted every frame. Saves ~1.3 ms per frame."""
+        dpr = p.device().devicePixelRatioF()
+        pm = getattr(self, "_garland_pm", None)
+        if pm is None or pm.devicePixelRatio() != dpr:
+            pm = QPixmap(int(W * dpr), int(34 * dpr)); pm.setDevicePixelRatio(dpr); pm.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pm); q.setRenderHints(QPainter.RenderHint.Antialiasing)
+            self._paint_garland(q); q.end()
+            self._garland_pm = pm
+        p.drawPixmap(0, 0, pm)
+
+    def _paint_garland(self, p):
+        """The actual garland: pine rope on the same sagging curve as the bulb wire (draw_lights), with berries and red bows at
+        the pins. The snow cap is drawn last, so the pins end up half buried in snow, which looks right."""
+        segs, y0 = 6, 9; sw = W / segs
+        wire = QPainterPath(); wire.moveTo(0, y0)
+        for i in range(segs): wire.quadTo(i * sw + sw / 2, y0 + 16, (i + 1) * sw, y0)
+        p.setBrush(NOBRUSH)
+        p.setPen(pen(QColor(10, 58, 36, 245), 7.5, True)); p.drawPath(wire)
+        p.setPen(pen(QColor(30, 124, 72, 240), 4.6, True)); p.drawPath(wire)
+        pt = lambda i, tt: ((1 - tt) ** 2 * i * sw + 2 * (1 - tt) * tt * (i * sw + sw / 2) + tt ** 2 * (i + 1) * sw,
+                            (1 - tt) ** 2 * y0 + 2 * (1 - tt) * tt * (y0 + 16) + tt ** 2 * y0)
+        p.setPen(pen(QColor(58, 168, 98, 225), 1.2, True))     # needles: little ticks fanning down both ways along the curve
+        for i in range(segs):
+            for n in range(1, 16):
+                bx, by = pt(i, n / 16.0); sg = 1 if n % 2 else -1
+                p.drawLine(QPointF(bx, by + 1), QPointF(bx + sg * 4.2, by + 5.2))
+        fill(p, QColor(224, 36, 52))
+        for i in range(segs):                                  # berries
+            for tt in (0.3, 0.7):
+                bx, by = pt(i, tt); p.drawEllipse(QPointF(bx, by + 1.5), 1.9, 1.9)
+        for i in range(1, segs):                               # bows on the pins
+            bx = i * sw
+            fill(p, QColor(214, 30, 46))
+            for sg in (-1, 1):
+                p.save(); p.translate(bx, y0 + 1); p.rotate(sg * 24)
+                p.drawEllipse(QPointF(sg * 5.2, 0), 5.2, 2.9); p.restore()
+            fill(p, GOLD); p.drawEllipse(QPointF(bx, y0 + 1), 2.3, 2.3)
+
+    def draw_drift(self, p):
+        """Eve: snow piled along the bottom edge, with a few glints. Static shape, only the glints move."""
+        d = QPainterPath(); d.moveTo(-2, H + 2); d.lineTo(-2, H - 7)
+        for i in range(11):
+            x = i * 38 - 2; d.quadTo(x + 19, H - 7 - (14, 6, 16, 8)[i % 4], x + 38, H - 7)
+        d.lineTo(W + 2, H + 2); d.closeSubpath()
+        g = QLinearGradient(0, H - 22, 0, H)
+        g.setColorAt(0, wh(250)); g.setColorAt(1, QColor(196, 214, 238, 250))
+        fill(p, QBrush(g)); p.drawPath(d)
+        for k in range(9):
+            x, y = 18 + k * 43, H - 6 - (k % 3) * 2.5; a = 70 + 150 * abs(math.sin(self.t * 2 + k * 1.7))
+            p.setPen(pen(qc(QColor(255, 236, 190), a), 1)); p.drawLine(QPointF(x - 2.4, y), QPointF(x + 2.4, y)); p.drawLine(QPointF(x, y - 2.4), QPointF(x, y + 2.4))
+
+    def draw_taps(self, p):
+        """Click ripples on empty space (drawn last, so they sit above the lyrics too): a soft disc + two rings that
+        expand and fade. Colour = white pulled a little towards the song colour."""
+        col = mix(wh(), self.accent_cur.lighter(140), 0.35)
+        for pos, t, sc in self.taps:
+            e = 1 - (1 - t) ** 3; fade = (1 - t) ** 1.4      # fast start that settles, fades out over the whole life
+            r = (12 + 72 * e) * sc
+            glow(p, pos, r, col, 70 * fade)
+            p.setBrush(NOBRUSH); p.setPen(pen(qc(col, 200 * fade), 2.2 - 1.2 * t)); p.drawEllipse(pos, r, r)
+            if t > 0.16:                                       # a second, smaller ring that trails the first one
+                u = (t - 0.16) / 0.84; r2 = (12 + 72 * (1 - (1 - u) ** 3)) * sc * 0.62
+                p.setPen(pen(qc(col, 130 * fade), 1.4)); p.drawEllipse(pos, r2, r2)
+
     def draw_snow(self, p):
         """Small flakes = dots, big flakes = little rotating 6-arm stars."""
         for x, y, r, _, _, _, a, rot, _ in self.flakes:
@@ -117,7 +221,12 @@ class Painter:
         if self.is_xmas:
             p.setFont(font(9, 600, 1.8)); p.setPen(wh(130))
             label = "NOW PLAYING" if self.playing else ("PAUSED" if self.active else "SPOTIFY")
-            p.drawText(QRectF(128, 28, 200, 16), LEFT, label)
+            if self.is_eve:                                    # gold "CHRISTMAS EVE" first, the usual label after it
+                fnt = font(9, 600, 1.8); p.setFont(fnt); eve = "CHRISTMAS EVE"
+                p.setPen(qc(GOLD, 245)); p.drawText(QRectF(128, 28, 200, 16), LEFT, eve)
+                p.setPen(wh(130)); p.drawText(QRectF(128 + QFontMetrics(fnt).horizontalAdvance(eve) + 7, 28, 200, 16), LEFT, "·  " + label)
+            else:
+                p.drawText(QRectF(128, 28, 200, 16), LEFT, label)
         c, r = self.btns["side"]; h = self.hv["side"]
         fill(p, wh(40 * h)); p.drawEllipse(c, r + 2 * h, r + 2 * h)
         d = -1 if self.side == "right" else 1
@@ -236,36 +345,62 @@ class Painter:
         return x, ARC_Y - ARC_A * math.sin(math.pi * u), \
             math.degrees(math.atan2(-ARC_A * math.pi * math.cos(math.pi * u), ARC_X1 - ARC_X0))
 
+    @staticmethod
+    def _draw_sparks(p, lst):
+        """Sparkle particles [x, y, vx, vy, age, life, size, colour], shrinking + fading with age."""
+        p.setPen(NOPEN)
+        for x, y, _, _, age, life, size, col in lst:
+            a = clamp(1 - age / life); p.setBrush(qc(col, 230 * a))
+            p.drawEllipse(QPointF(x, y), size * (0.4 + 0.6 * a), size * (0.4 + 0.6 * a))
+
     def draw_xmas(self, p):
-        """Whole countdown: tree, route, trail, sleigh, gift tag, caption."""
-        d = self.xmas_days
+        """Whole countdown: tree, route, trail, sleigh, gift tag, caption.
+        clock_mode = the last 48h: the tag becomes a wider HH:MM:SS clock, so the first route dots and the caption make room."""
+        d = self.xmas_days; clock = self.clock_mode
         self._draw_tree(p, d)
         reach = self.sled_p * 24                               # route dots: one per day, gold once Santa passed, big = week start
         for i in range(24):
             x, y, _ = self.arc_pt(i / 24.0); r = 1.7 if i % 7 == 0 else 1.0
+            if clock and x < CLOCK_TAG_X1 + 3: continue        # hidden behind the wide clock tag anyway
             fill(p, qc(GOLD, 235) if d <= 24 and i <= reach + 0.02 else wh(50)); p.drawEllipse(QPointF(x, y), r, r)
-        for x, y, _, _, age, life, size, col in self.trail:    # sparkle trail behind the sleigh
-            a = clamp(1 - age / life); p.setBrush(qc(col, 230 * a))
-            p.drawEllipse(QPointF(x, y), size * (0.4 + 0.6 * a), size * (0.4 + 0.6 * a))
+        self._draw_sparks(p, self.trail)                       # sparkle trail behind the sleigh
         if d >= 0:
             x, y, ang = self.arc_pt(clamp(self.sled_p))
             self._draw_sleigh(p, x, y - 4 + math.sin(self.t * 3.2) * 1.1, ang, abs(self.sled_target() - self.sled_p) > 0.01)
         self._draw_tag(p, d)
         p.setFont(font(8, 500, 1.4)); p.setPen(qc(GOLD, 215))
-        p.drawText(QRectF(240, 148, 96, 12), CENTER, "UNTIL CHRISTMAS" if d > 0 else ("MERRY CHRISTMAS!" if d == 0 else "HAPPY HOLIDAYS"))
+        cap = QRectF(CLOCK_TAG_X1 - 2, 153, 84, 12) if clock else QRectF(240, 148, 96, 12)
+        p.drawText(cap, CENTER, "UNTIL CHRISTMAS" if d > 0 else ("MERRY CHRISTMAS!" if d == 0 else "HAPPY HOLIDAYS"))
 
     def _draw_tag(self, p, d):
-        """Gift tag with the days left, swings a little like it's hanging from a string."""
+        """Gift tag, swings a little like it's hanging from a string. Shows the days left, or in the last 48h a live
+        HH:MM:SS (clock_mode, wider tag). Christmas day = star, after that = XMAS. Eve adds a golden halo."""
+        clock = self.clock_mode; w = CLOCK_TAG_W if clock else 42
         p.save(); hole = QPointF(7.5, 7.5)
-        p.translate(198 + hole.x(), 113 + hole.y()); p.rotate(math.sin(self.t * 1.7) * 3.0); p.translate(-hole.x(), -hole.y())
+        p.translate((CLOCK_TAG_X0 if clock else 198) + hole.x(), 113 + hole.y())
+        p.rotate(math.sin(self.t * 1.7) * 3.0); p.translate(-hole.x(), -hole.y())
+        if self.is_eve: glow(p, QPointF(w / 2, 20), 40 + w / 3, GOLD, 70 + 45 * math.sin(self.t * 3))
         string = QPainterPath(); string.moveTo(hole); string.cubicTo(2, -2, -6, 2, -9, -6)
         p.setPen(pen(qc(RED, 235), 1.4, True)); p.setBrush(NOBRUSH); p.drawPath(string)
         tag = QPainterPath(); tag.moveTo(0, 8)
-        for pt in ((8, 0), (42, 0), (42, 40), (0, 40)): tag.lineTo(*pt)
+        for pt in ((8, 0), (w, 0), (w, 40), (0, 40)): tag.lineTo(*pt)
         tag.closeSubpath()
         g = QLinearGradient(0, 0, 0, 40); g.setColorAt(0, QColor(255, 248, 234)); g.setColorAt(1, QColor(238, 222, 196))
-        p.setPen(pen(qc(GOLD, 200))); p.setBrush(QBrush(g)); p.drawPath(tag)
+        p.setPen(pen(qc(GOLD, 255 if self.is_eve else 200), 1.6 if self.is_eve else 1.0)); p.setBrush(QBrush(g)); p.drawPath(tag)
         fill(p, QColor(20, 26, 36)); p.drawEllipse(hole, 1.8, 1.8)
+        if clock:
+            secs = max(0, int(self.xmas_secs))
+            cw = w / 3.0
+            for i, (v, lab) in enumerate(((secs // 3600, "HRS"), (secs % 3600 // 60, "MIN"), (secs % 60, "SEC"))):
+                p.setPen(QColor(168, 24, 40)); p.setFont(font(15, 700))
+                p.drawText(QRectF(i * cw, 9, cw, 20), CENTER, f"{v:02d}")
+                p.setFont(font(8, 600, 0.8)); p.setPen(QColor(120, 70, 40, 235))
+                p.drawText(QRectF(i * cw, 29, cw, 10), CENTER, lab)
+            blink = 0.45 + 0.55 * abs(math.sin(self.t * math.pi))           # the colons pulse once a second, like the seconds
+            fill(p, QColor(168, 24, 40, int(255 * blink)))
+            for i in (1, 2):
+                for cy in (15.5, 22.5): p.drawEllipse(QPointF(i * cw, cy), 1.2, 1.2)
+            p.restore(); return
         if d > 0:
             p.setPen(QColor(168, 24, 40)); p.setFont(font(21, 700)); p.drawText(QRectF(0, 10, 42, 20), CENTER, str(d))
         else:
@@ -275,11 +410,18 @@ class Painter:
         p.restore()
 
     def _draw_tree(self, p, d):
-        """Mini tree + twinkle lights + pulsing star (pulses harder on Christmas day)."""
+        """Mini tree + twinkle lights + pulsing star (pulses harder on Christmas day).
+        Eve: 15% bigger, baubles, a rotating halo of rays round the star, and presents at its feet."""
+        eve = self.is_eve
+        p.save()
+        if eve: p.translate(TREE_X, 149); p.scale(1.15, 1.15); p.translate(-TREE_X, -149)    # grow from the trunk
         fill(p, QColor(110, 70, 40)); p.drawRect(QRectF(TREE_X - 2, 144, 4, 5))
         for base, hw, apex, col in ((144, 12, 128, QColor(24, 112, 66)), (134, 9.5, 118, QColor(30, 134, 78)),
                                     (124, 6.5, 109, QColor(40, 156, 92))):
             p.setBrush(col); p.drawPolygon(poly((TREE_X - hw, base), (TREE_X + hw, base), (TREE_X, apex)))
+        if eve:
+            for i, (bx, by) in enumerate(((347.5, 141.5), (353.5, 135.5), (346, 130.5), (354.5, 124.5), (348.5, 121), (351.5, 116))):
+                p.setBrush((RED, GOLD, QColor(235, 235, 245))[i % 3]); p.drawEllipse(QPointF(bx, by), 1.9, 1.9)
         lights = ((343, 139), (357, 139), (350, 134), (345, 128), (353, 127), (347, 119), (353, 119), (350, 113.5))
         for i, (lx, ly) in enumerate(lights):
             col = XMAS[i % 4]; tw = 0.5 + 0.5 * math.sin(self.t * 3.4 + i * 1.9)
@@ -287,21 +429,43 @@ class Painter:
             p.setBrush(mix(col.darker(140), col.lighter(130), tw)); p.drawEllipse(QPointF(lx, ly), 1.4, 1.4)
         pulse = 0.5 + 0.5 * math.sin(self.t * 4)
         big = 1.0 + (0.35 if d <= 0 else 0.1) * pulse
-        glow(p, QPointF(TREE_X, 106.5), 11 * big, GOLD, 150 + 80 * pulse)
-        p.setBrush(QColor(255, 214, 110)); p.drawPolygon(star_poly(TREE_X, 106.5, 4.6 * big, 1.9 * big))
+        glow(p, QPointF(TREE_X, 106.5), 11 * big * (1.6 if eve else 1), GOLD, 150 + 80 * pulse)
+        if eve:
+            p.setPen(pen(qc(GOLD, 120 + 70 * pulse), 0.9, True))
+            for k in range(8):
+                ang = self.t * 0.6 + k * math.pi / 4; r0, r1 = 5.5, (14 if k % 2 == 0 else 10)
+                p.drawLine(QPointF(TREE_X + r0 * math.cos(ang), 106.5 + r0 * math.sin(ang)),
+                           QPointF(TREE_X + r1 * math.cos(ang), 106.5 + r1 * math.sin(ang)))
+        p.setPen(NOPEN); p.setBrush(QColor(255, 214, 110)); p.drawPolygon(star_poly(TREE_X, 106.5, 4.6 * big, 1.9 * big))
+        p.restore()
+        if eve:                                                # presents: x, y, w, h, box colour, ribbon colour
+            for x, y, w, h, box, rib in ((322, 141, 11, 8, SANTA_RED, GOLD), (366, 142, 10, 7, QColor(36, 150, 92), RED),
+                                         (334, 145, 7, 4.5, GOLD, RED)):
+                fill(p, box); p.drawRoundedRect(QRectF(x, y, w, h), 1, 1)
+                p.setBrush(rib); p.drawRect(QRectF(x + w / 2 - 0.8, y, 1.6, h)); p.drawRect(QRectF(x, y + h / 2 - 0.7, w, 1.4))
+                p.drawEllipse(QPointF(x + w / 2, y - 0.5), 1.8, 1.2)
 
-    def _draw_sleigh(self, p, x, y, ang, moving):
-        """Reindeer + sleigh + Santa, all hand-drawn shapes. Legs only wiggle fast while it's moving."""
-        p.save(); p.translate(x, y); p.rotate(ang); p.scale(0.82, 0.82)
-        g = math.sin(self.t * (16 if moving else 9)); P = QPointF
-        p.setPen(pen(wh(120), 0.8)); p.drawLine(P(8, -3), P(14, -4.5))                  # reindeer first, it's ahead of the sleigh
+    def _draw_deer(self, p, ox, g, nose):
+        """One reindeer, ox = how far in front of the first one it runs, g = leg swing (-1..1). Only the leader gets the red nose."""
+        P = QPointF
         p.setPen(pen(QColor(120, 76, 46), 1.2, True))
-        for off, sg in ((0, 1), (3.5, -1)): p.drawLine(P(15 + off, -3), P(14.5 + off - 2.2 * g * sg, 2))
-        fill(p, QColor(140, 90, 56)); p.drawEllipse(P(19, -5), 5.2, 2.9); p.drawEllipse(P(24.6, -8.6), 2.3, 2.0)
+        for off, sg in ((0, 1), (3.5, -1)): p.drawLine(P(ox + 15 + off, -3), P(ox + 14.5 + off - 2.2 * g * sg, 2))
+        fill(p, QColor(140, 90, 56)); p.drawEllipse(P(ox + 19, -5), 5.2, 2.9); p.drawEllipse(P(ox + 24.6, -8.6), 2.3, 2.0)
         p.setPen(pen(QColor(205, 176, 128), 0.9, True))                                  # antlers
-        p.drawLine(P(23.8, -10.2), P(22.8, -14)); p.drawLine(P(22.8, -14), P(21.4, -15.4)); p.drawLine(P(25.6, -10.2), P(26.6, -14))
-        glow(p, P(27, -8.3), 4, RED, 220)                                                # red nose
-        p.setBrush(QColor(255, 70, 80)); p.drawEllipse(P(26.8, -8.2), 1.0, 1.0)
+        p.drawLine(P(ox + 23.8, -10.2), P(ox + 22.8, -14)); p.drawLine(P(ox + 22.8, -14), P(ox + 21.4, -15.4))
+        p.drawLine(P(ox + 25.6, -10.2), P(ox + 26.6, -14))
+        if nose:
+            glow(p, P(ox + 27, -8.3), 4, RED, 220)                                       # red nose
+            p.setBrush(QColor(255, 70, 80)); p.drawEllipse(P(ox + 26.8, -8.2), 1.0, 1.0)
+
+    def _draw_sleigh(self, p, x, y, ang, moving, deer=1, scale=0.82):
+        """Reindeer + sleigh + Santa, all hand-drawn shapes. Legs only wiggle fast while it's moving.
+        deer=3, scale=1.55 is the big Christmas Eve team."""
+        p.save(); p.translate(x, y); p.rotate(ang); p.scale(scale, scale)
+        g = math.sin(self.t * (16 if moving else 9)); P = QPointF
+        p.setPen(pen(wh(120), 0.8)); p.drawLine(P(8, -3), P(14 + 15 * (deer - 1), -4.5))   # reins first, the deer are ahead of the sleigh
+        for k in range(deer - 1, -1, -1):                                                 # far deer first so the near ones overlap them
+            self._draw_deer(p, 15 * k, g * (1 if k % 2 == 0 else -1), k == deer - 1)
         p.setPen(pen(qc(GOLD, 240), 1.5, True)); p.setBrush(NOBRUSH)                      # sleigh runner + body
         run = QPainterPath(); run.moveTo(-9, 4); run.lineTo(7, 4); run.quadTo(12, 4, 11, -1); p.drawPath(run)
         body = QPainterPath(); body.moveTo(-8, 3); body.lineTo(-8, -3); body.quadTo(-8, -5, -5, -5)
@@ -387,6 +551,8 @@ class Painter:
         gap, rad = (22, 16) if regular else (27, 14)
         pp = QPainterPath(); pp.addRoundedRect(panel, rad, rad)
         fill(p, wh(22 if regular else 17)); p.drawPath(pp)
+        if self.is_eve:                                        # Eve: thin gold edge round the lyrics box
+            p.setPen(pen(qc(GOLD, 85))); p.setBrush(NOBRUSH); p.drawPath(pp)
         if regular:                                            # song-coloured tint + hairline edge
             p.setBrush(qc(self.accent_cur, 38)); p.drawPath(pp)
             p.setPen(pen(qc(self.accent_cur.lighter(145), 85))); p.setBrush(NOBRUSH); p.drawPath(pp)
