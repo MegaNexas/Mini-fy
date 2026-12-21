@@ -104,6 +104,7 @@ assets/           logo.png, logo-animated.svg (the logo at the top of this READM
 ## Roadmap
 
 - A special **New Year 2027** panel design
+- **YouTube Music** implementation: show and control what is playing there too, not only Spotify
 - A unique dynamic circular audio spectrum orb diplays when mini-fy is minimized on the screen
 - Replace the left/right position button with a MORE button that holds every right-click option
 - Shuffle and repeat buttons on the panel
