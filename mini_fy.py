@@ -5,12 +5,13 @@ Mini-fy - always-on-top mini player for Spotify on Windows 10/11.
 * Synced lyrics come from LRCLIB (free, no key)
 * Stays on top of apps and the desktop, and keeps working while Spotify is minimized
 * Drag the panel anywhere and let go: it snaps to the closest side or corner of the screen
-* Double-click an empty spot to jump to the opposite top corner (top-left <-> top-right), click the arrow to flip it to the other side
+* Double-click an empty spot to jump to the opposite top corner (top-left <-> top-right), click the three dots for the menu
 * Click an empty spot for a ripple
-* Right-click the panel or use the tray icon for more options (design, Open Spotify, snow, startup, quit)
+* Right-click the panel or the tray icon for more options (design, size, opacity, startup, quit)
+* Hold the right button on the panel to hide it, click the tray icon to show it again
 
 Run:  pythonw mini_fy.py        (add --left or --right to force a top corner)
-Preview the Christmas scenes any time of year:  mini_fy.py --date=2026-12-24T18:30:00   (fake clock, it keeps ticking)
+Preview the New Year countdown any time of year:  mini_fy.py --date=2026-12-31T23:59:40   (fake clock, it keeps ticking)
 Developed by MegaNexas - updates on Twitter/X (@MegaNexas_)
 """
 import faulthandler
@@ -18,8 +19,8 @@ import sys
 import traceback
 from datetime import datetime
 
-from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QApplication
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
 
 from minify.bridges import MediaBridge, VolumeBridge
 from minify.config import LOG, LOGO
@@ -35,6 +36,7 @@ def install_crash_log():
     log = open(LOG, "a", buffering=1, encoding="utf-8")
     faulthandler.enable(log)
 
+    # The last words of a dying program, timestamped and filed.
     def hook(kind, value, tb):
         log.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} ---\n" + "".join(traceback.format_exception(kind, value, tb)))
         if sys.__stderr__:
@@ -42,10 +44,10 @@ def install_crash_log():
     sys.excepthook = hook
 
 
-# --date=YYYY-MM-DD or --date=YYYY-MM-DDTHH:MM:SS makes the Christmas scenes read a fake "now", so the countdown clock
-# (Dec 23-24) and the Christmas Eve scene (Dec 24) can be checked in July. It has to run before the panel exists,
-# because the panel reads the date while it is being built. A .bat file splits "--date=<value>" at the "=" when it passes
-# the argument on in debug mode, so "--date <value>" is accepted too. A typo just means the real clock is used.
+# --date=YYYY-MM-DD or --date=YYYY-MM-DDTHH:MM:SS makes the holiday scenes read a fake "now", so the New Year countdown
+# and fireworks can be checked in July. It has to run before the panel exists, because the panel reads the date while it
+# is being built. A .bat file splits "--date=<value>" at the "=" when it passes the argument on in debug mode, so
+# "--date <value>" is accepted too. A typo just means the real clock is used. Time travel on a budget.
 def apply_fake_clock():
     args = sys.argv[1:]
     for i, a in enumerate(args):
@@ -60,6 +62,7 @@ def apply_fake_clock():
 # Startup order matters: crash log first, then the single-instance check, then Qt, then the fonts (they need the app),
 # then the fake clock (it has to exist before the Overlay reads the date), and last the two background bridges plus the
 # panel. setQuitOnLastWindowClosed(False) is what keeps the app alive in the tray while the panel is hidden.
+# Order matters. Shuffle it and nothing works, nice and quietly.
 def main():
     install_crash_log()
     if not single_instance():

@@ -1,27 +1,27 @@
-"""Background threads: Spotify through the Windows media session (SMTC), lyrics from LRCLIB and per-app volume (pycaw).
+"""Background threads: Spotify through the Windows media session (SMTC), lyrics lookups and per-app volume (pycaw).
 Nothing in here may touch Qt widgets. The threads only emit signals, and Qt queues those onto the UI thread."""
 import asyncio
 import hashlib
-import re
 import threading
 import time
 from datetime import datetime, timezone
 
 import requests
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtGui import QImage
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QImage
 
-from .config import VERSION
+from . import extras, lyrics
 from .gfx import clamp
+from .sources import pick_session
 from .winutil import spotify_running
 
-# winsdk is the bridge to Windows' media session. If it is missing the panel still opens, it just cannot read Spotify,
+# winrt is the bridge to Windows' media session. If it is missing the panel still opens, it just cannot read Spotify,
 # and MediaBridge._poll shows a hint on the panel instead of crashing.
 try:
-    from winsdk.windows.media.control import (
+    from winrt.windows.media.control import (
         GlobalSystemMediaTransportControlsSessionManager as SMTC,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PBS)
-    from winsdk.windows.storage.streams import Buffer, InputStreamOptions
+    from winrt.windows.storage.streams import Buffer, InputStreamOptions
 except Exception:
     SMTC = None
 
@@ -36,13 +36,15 @@ except Exception:
 
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Spotify, lyrics and process watching   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
-# One object, three jobs: poll the media session twice a second, fetch lyrics on request and watch whether Spotify.exe is
-# alive. Signals: state = one dict per poll, lyrics_ready = (track key, line times, line texts, status) where the key
-# lets the UI drop lyrics that arrive after the song already changed, spotify_proc = Spotify.exe started / closed.
+# One object, four jobs: poll the media session twice a second, fetch lyrics on request, download the optional
+# dictionaries and watch whether Spotify.exe is alive. Signals: state = one dict per poll, lyrics_ready = (track key,
+# lyric versions, status) where the key lets the UI drop lyrics that arrive after the song already changed, extras_done
+# = did the download work, spotify_proc = Spotify.exe started / closed. Busy little fellow.
 class MediaBridge(QObject):
-    state = pyqtSignal(dict)
-    lyrics_ready = pyqtSignal(str, list, list, str)
-    spotify_proc = pyqtSignal(bool)
+    state = Signal(dict)
+    lyrics_ready = Signal(str, list, str)
+    spotify_proc = Signal(bool)
+    extras_done = Signal(bool)
 
     # ART_GIVE_UP: seconds to wait for a real cover before showing the note icon. ART_STALE_WAIT: SMTC keeps serving the
     # OLD cover for a moment after a skip, so an identical image is ignored for this long.
@@ -68,7 +70,7 @@ class MediaBridge(QObject):
         threading.Thread(target=self._run, daemon=True).start()
         threading.Thread(target=self._proc_loop, daemon=True).start()
 
-    # The media thread: its own asyncio loop, because the winsdk calls are all async.
+    # The media thread: its own asyncio loop, because the winrt calls are all async.
     def _run(self):
         asyncio.set_event_loop(self.loop)
         self.loop.create_task(self._poll())
@@ -76,6 +78,7 @@ class MediaBridge(QObject):
 
     # Watches Spotify.exe once a second. Debounced: Spotify has to be gone for 3 checks in a row before "closed" is
     # reported, so a quick restart does not flicker the panel. "Running" is reported immediately.
+    # 3 strikes before we believe it. Spotify likes to skip town and stroll back in.
     def _proc_loop(self):
         last = None
         miss = 0
@@ -87,12 +90,12 @@ class MediaBridge(QObject):
                 self.spotify_proc.emit(st)
             time.sleep(1.0)
 
-    # The poll loop, twice a second. Any error is shown on the panel instead of killing the loop. Without winsdk it just
+    # The poll loop, twice a second. Any error is shown on the panel instead of killing the loop. Without winrt it just
     # keeps reporting that it is missing.
     async def _poll(self):
         if SMTC is None:
             while True:
-                self.state.emit({"active": False, "error": "Install winsdk (Windows only)"})
+                self.state.emit({"active": False, "error": "Install winrt (Windows only)"})
                 await asyncio.sleep(2)
         mgr = await SMTC.request_async()
         while True:
@@ -115,6 +118,7 @@ class MediaBridge(QObject):
     # Decide whether an image may become the cover. Only square-ish images pass (16:9 video frames are skipped) and
     # never the previous song's stale cover: the same hash as before, on a different album, within ART_STALE_WAIT
     # seconds of the track change, is treated as stale and rejected.
+    # Bouncer for album art. Video frames with fake IDs stay out.
     def _accept_art(self, data, now):
         img = QImage.fromData(data) if data else QImage()
         if img.isNull() or min(img.width(), img.height()) < 64:
@@ -133,7 +137,8 @@ class MediaBridge(QObject):
     # The position is extrapolated from the time of the last update, so the bar moves smoothly between polls. In "thumb"
     # None means nothing new, bytes means a new cover and b"" means give up and show the placeholder.
     async def _tick(self, mgr):
-        s = next((c for c in mgr.get_sessions() if "spotify" in (c.source_app_user_model_id or "").lower()), None)
+        # Who counts as a music player is decided in sources.py. Today the guest list says: Spotify.
+        s, _ = pick_session(mgr.get_sessions(), is_playing=lambda c: c.get_playback_info().playback_status == PBS.PLAYING)
         self._session = s
         if s is None:
             self._last_key = None
@@ -175,7 +180,7 @@ class MediaBridge(QObject):
 
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Commands to Spotify   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
-    # The thread-safe entry point for the UI: toggle / next / prev / seek. It only schedules the coroutine on the media
+    # The thread-safe entry point for the UI: toggle / pause / next / prev / seek. It only schedules the coroutine on the media
     # thread's loop and returns immediately.
     def cmd(self, name, arg=None):
         asyncio.run_coroutine_threadsafe(self._cmd(name, arg), self.loop)
@@ -189,6 +194,8 @@ class MediaBridge(QObject):
         try:
             if name == "toggle":
                 await s.try_toggle_play_pause_async()
+            elif name == "pause":
+                await s.try_pause_async()
             elif name == "next":
                 await s.try_skip_next_async()
             elif name == "prev":
@@ -198,43 +205,23 @@ class MediaBridge(QObject):
         except Exception:
             pass
 
-    # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Lyrics (LRCLIB, free, no key)   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
+    # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Lyrics (see lyrics.py)   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
+
+    # The optional dictionaries download in the background, the music does not wait.
+    def install_extras(self):
+        threading.Thread(target=lambda: self.extras_done.emit(extras.install()), daemon=True).start()
 
     # Each lookup gets its own thread, so a slow request can never freeze the panel.
     def fetch_lyrics(self, key, title, artist, album, dur):
         threading.Thread(target=self._lyrics_worker, args=(key, title, artist, album, dur), daemon=True).start()
 
-    # The lookup itself. Order: exact match, then cleaned title (no "(feat ...)" or "- Remastered") with the first artist,
-    # then a search that picks the result with the closest duration. Only synced lyrics are used, plain ones are useless
-    # for the scrolling effect. The result goes out through lyrics_ready, always with the original key.
+    # The result goes out through lyrics_ready, always with the original key.
     def _lyrics_worker(self, key, title, artist, album, dur):
-        base, hdr = "https://lrclib.net/api/", {"User-Agent": f"Mini-fy/{VERSION}"}
-        clean = re.sub(r"\s*(\(|\[|-\s).*$", "", title or "").strip() or title
-        first = (artist or "").split(",")[0].strip()
-
-        def get(path, **params):
-            r = requests.get(base + path, params=params, headers=hdr, timeout=8)
-            return r.json() if r.ok else None
         try:
-            data = (get("get", artist_name=artist, track_name=title, album_name=album, duration=int(dur))
-                    or get("get", artist_name=first, track_name=clean))
-            if not data:
-                found = [x for x in get("search", track_name=clean, artist_name=first) or [] if x.get("syncedLyrics")]
-                data = min(found, key=lambda x: abs((x.get("duration") or 0) - dur), default=None)
+            lyrics.find(title, artist, album, dur,
+                        lambda versions, status: self.lyrics_ready.emit(key, versions, status))
         except Exception:
-            data = None
-        times, texts, status = [], [], "none"
-        if data and data.get("instrumental"):
-            status = "instrumental"
-        elif data and data.get("syncedLyrics"):
-            rows = []
-            for line in data["syncedLyrics"].splitlines():
-                text = re.sub(r"\[.*?\]", "", line).strip() or "♪"
-                rows += [(int(m) * 60 + float(s), text) for m, s in re.findall(r"\[(\d+):(\d+(?:\.\d+)?)\]", line)]
-            rows.sort()
-            times, texts = [r[0] for r in rows], [r[1] for r in rows]
-            status = "synced" if rows else "none"
-        self.lyrics_ready.emit(key, times, texts, status)
+            self.lyrics_ready.emit(key, [], "none")
 
 
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Spotify's volume   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
@@ -242,8 +229,8 @@ class MediaBridge(QObject):
 # Controls ONLY Spotify's volume through the Windows per-app mixer, on its own COM thread. Signals: changed = (volume
 # 0..1, muted, is there a Spotify audio session) and level = the real output peak 0..1, which drives the equalizer bars.
 class VolumeBridge(QObject):
-    changed = pyqtSignal(float, bool, bool)
-    level = pyqtSignal(float)
+    changed = Signal(float, bool, bool)
+    level = Signal(float)
 
     # _vol / _mute hold the value the UI wants applied (None = nothing pending), guarded by _lock. _wake lets the loop
     # react right away instead of waiting for its next scan. _last is the last volume that was read back.
@@ -256,6 +243,7 @@ class VolumeBridge(QObject):
         self._mute = None
         self._last = (0.5, False)
 
+    # VolumeBridge clocks in. Daemon thread, so it never holds up closing time.
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
 

@@ -2,6 +2,7 @@
 import ctypes
 import os
 import sys
+from ctypes import wintypes
 
 # winreg only exists on Windows. The startup helpers catch the resulting errors, so a missing module is harmless.
 try:
@@ -30,6 +31,7 @@ class PROCESSENTRY32W(ctypes.Structure):
 # Cheap "is Spotify.exe alive" check: take a snapshot of the process list and look for the name. On other systems it
 # answers True so the panel can be tested without Spotify. 0x2 is TH32CS_SNAPPROCESS, and the snapshot handle is always
 # closed again in the finally block.
+# A lot of Win32 just to ask "you alive, pal?"
 def spotify_running():
     if not WIN:
         return True
@@ -114,6 +116,72 @@ def autostart_set(on):
         pass
 
 
+# -_-_-_-_-_-_-_-_-_-_-_-_-_-   Fullscreen detector   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+# A private copy of user32, so the argument types set here cannot trip up anyone else using ctypes.windll.
+def _user32():
+    u = ctypes.WinDLL("user32")
+    H = wintypes.HWND
+    u.GetForegroundWindow.restype = H
+    u.MonitorFromWindow.restype = wintypes.HANDLE
+    u.MonitorFromWindow.argtypes = [H, wintypes.DWORD]
+    u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+    u.GetWindowRect.argtypes = [H, ctypes.POINTER(wintypes.RECT)]
+    u.GetClassNameW.argtypes = [H, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowLongW.argtypes = [H, ctypes.c_int]
+    u.GetWindowThreadProcessId.argtypes = [H, ctypes.POINTER(wintypes.DWORD)]
+    u.IsZoomed.argtypes = u.IsIconic.argtypes = u.IsWindowVisible.argtypes = [H]
+    return u
+
+
+# The monitor a window is on (2 = "the nearest one, I guess").
+def monitor_of(hwnd):
+    return _user32().MonitorFromWindow(hwnd, 2) if WIN else None
+
+
+# Does this window swallow its whole monitor, taskbar and all? A merely maximized window with a title bar does not
+# count, even when an auto-hiding taskbar makes it LOOK that greedy. The desktop is fullscreen too, but it is not a movie.
+def _covers_monitor(u, hwnd):
+    if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+        return False
+    name = ctypes.create_unicode_buffer(64)
+    u.GetClassNameW(hwnd, name, 64)
+    if name.value in ("Progman", "WorkerW", "Shell_TrayWnd"):
+        return False
+    if u.IsZoomed(hwnd) and u.GetWindowLongW(hwnd, -16) & 0x00C00000 == 0x00C00000:
+        return False
+    r, info = wintypes.RECT(), MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    u.GetWindowRect(hwnd, ctypes.byref(r))
+    u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(info))
+    m = info.rcMonitor
+    return r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom
+
+
+# Returns the window that is hogging the panel's monitor, or None. "last" is the previous answer: clicking something
+# on a second monitor must not make us think the movie on the first one ended. Our own menu getting focus changes nothing.
+def fullscreen_window(monitor, last=None):
+    if not WIN:
+        return None
+    try:
+        u = _user32()
+        hwnd = u.GetForegroundWindow()
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return last
+        here = not monitor or u.MonitorFromWindow(hwnd, 2) == monitor
+        if here:
+            return hwnd if _covers_monitor(u, hwnd) else None
+        return last if last and _covers_monitor(u, last) else None
+    except Exception:
+        return None
+
+
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Window helpers   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
 # Named mutex so a manual launch plus the startup entry can never open two panels. The handle is kept in a module
@@ -135,6 +203,7 @@ def single_instance():
 
 # Force the window to HWND_TOPMOST (-1). Qt's always-on-top flag alone gets lost behind some fullscreen-ish apps. The
 # flags 0x1 | 0x2 | 0x10 mean no move, no resize, no activate, so this never steals focus from the app underneath.
+# Windows forgets, so we remind it.
 def set_topmost(widget):
     if not WIN or not widget.isVisible():
         return

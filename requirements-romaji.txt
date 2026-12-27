@@ -1,0 +1,5 @@
+# The optional Japanese and Chinese dictionaries. Invite only: the launcher asks first.
+fugashi>=1.5.2
+unidic-lite>=1.0.8
+jaconv>=0.4
+pypinyin>=0.50

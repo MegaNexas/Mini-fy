@@ -1,28 +1,27 @@
-"""The panel window: state, the animation tick, drag-and-snap motion, mouse input, the menu and the tray icon.
+"""The panel window: state, the animation tick, drag-and-snap motion, mouse input, and (in menu.py) the menu and tray icon.
 All painting lives in paint.py (Painter), which is mixed into Overlay and reads the state that is created here."""
 import bisect
 import math
 import random
 import time
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QImage, QPainterPath, QPixmap
-from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QImage, QPainterPath, QPixmap
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 
-from .config import APP_NAME, LOGO, load_cfg, save_cfg
-from .gfx import (wh, CLOCK_HOURS, GOLD, GREEN, H, LAYOUT, M, NEUTRAL, RED, W, clamp, days_to_xmas, font, mix,
-                  secs_to_xmas)
+from . import extras, lyrics
+from .config import load_cfg, save_cfg
+from .hotkeys import Hotkeys
+from .menu import MenuMixin
+from .newyear import NewYear
+from .gfx import (wh, GOLD, GREEN, H, LAYOUT, M, NEUTRAL, RED, W, clamp, mix)
 from .paint import Painter
-from .winutil import autostart_enabled, autostart_set, open_spotify, set_topmost
+from .winutil import autostart_enabled, fullscreen_window, monitor_of, set_topmost
 
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Tuning values   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
-DESIGN_NAMES = {"regular": "2K Player Design", "christmas": "Christmas Holiday Design"}
-
-# Snow: 75 flakes is plenty on a normal day and more only costs CPU, so the big blizzard is saved for Christmas Eve.
-# FLY_EVERY / FLY_SECS: on Eve Santa's team crosses the card for FLY_SECS seconds, once every FLY_EVERY seconds.
-SNOW_FLAKES, EVE_FLAKES = 75, 190
-FLY_EVERY, FLY_SECS = 24.0, 6.5
+# Snow: 75 flakes is plenty and more only costs CPU.
+SNOW_FLAKES = 75
 
 # The 8 places the panel can snap to, named "row-column": the four corners plus the middle of each screen edge. DOCK_GAP is
 # the distance in px between the card and the screen edge once it is docked.
@@ -50,11 +49,15 @@ LAND_SECS, LAND_NEAR = 0.8, 8.0
 # BACK_SECS: how long the glide back from the overshoot takes.
 BACK_SECS = 0.42
 
+# Hold the right button this long (ms) and the panel takes the hint. Shorter is just a normal right-click.
+HOLD_HIDE_MS = 600
+
 # One click ripple lives for this many seconds.
 TAP_SECS = 1.15
 
 
-class Overlay(Painter, QWidget):
+# The panel itself: a little window that knows how to fly, snow, count down and sing.
+class Overlay(MenuMixin, NewYear, Painter, QWidget):
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Setup   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
     # Builds the window and ALL state. The flags are one deliberate set: frameless, always on top, Tool (no taskbar button)
@@ -68,10 +71,9 @@ class Overlay(Painter, QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
-        self.resize(W + 2 * M, H + 2 * M)
 
         # Saved settings. The dock is where the panel lives (one of DOCKS). Old settings files only know "side", which
-        # becomes the matching top corner. self.side is always plain left / right, it also drives the arrow direction.
+        # becomes the matching top corner. self.side is always plain left / right.
         cfg = load_cfg()
         self.dock = f"top-{side}" if side else (cfg["dock"] if cfg["dock"] in DOCKS else f"top-{cfg['side']}")
         self.screen_name = None if side else cfg["screen"]
@@ -79,9 +81,24 @@ class Overlay(Painter, QWidget):
         if self.dock.split("-")[1] != "center":
             self.side = self.dock.split("-")[1]
         self.snow_on = cfg["snow"]
+        self.fireworks_on = cfg["fireworks"]
+        self.fireworks_mode = "lite" if cfg["fireworks_mode"] == "lite" else "show"
         self.auto_open = cfg["auto_open"]
-        self.design = cfg["design"] if cfg["design"] in LAYOUT else "christmas"
+        # New Year became the default in 1.2.00. Older settings files already hold "christmas", so switch them over once;
+        # whatever is picked in the menu after that is kept.
+        if not cfg.get("ny_default"):
+            cfg["design"] = "newyear"
+            save_cfg(design="newyear", ny_default=True)
+        self.design = cfg["design"] if cfg["design"] in LAYOUT else "newyear"
         self.spotify_up = None
+
+        # Menu settings: panel size, how solid it is (percent), and whether it can be dragged
+        self.scale = cfg["scale"]
+        self.opacity = max(40, min(100, cfg["opacity"]))
+        self.locked = cfg["locked"]
+        self.lyr_offset = 0.0
+        self._apply_size()
+        self.setWindowOpacity(self.opacity / 100)
 
         # "Start with Windows" is its own saved tick. The very first run after updating from 1.0.x has no saved value yet,
         # so it is read once from the real Windows startup entry, that way nobody loses the choice they already made.
@@ -106,6 +123,13 @@ class Overlay(Painter, QWidget):
         self.bg_fade = 1.0
         self.lyr_t, self.lyr_s = [], []
         self.lyr_status = "idle"
+        self.lyr_versions, self.lyr_shown, self.lyr_pick = [], None, None
+        # Lyric state. versions is everything found for the song, pick is your hand-chosen one (None = let Mini-fy
+        # decide), shown is what is on the panel. extras_state tracks the optional dictionaries and press_lyrics
+        # remembers a press that started on the lyrics box.
+        self.romanize_on = cfg["romanize"]
+        self.extras_state = "ready" if extras.installed() else "missing"
+        self.press_lyrics = False
         self.lyr_pos = -1.0
         self.lyr_idx = -2
         self.line_pop = 0.0
@@ -130,16 +154,10 @@ class Overlay(Painter, QWidget):
         self.level = 0.0
         self.level_t = 0.0
 
-        # Countdown scene (Christmas design only). The stars are the Eve night sky and are built ONCE, so they do not
-        # jump around every frame. sky_trail is the sparkle dust behind Santa's Eve fly-by.
-        self.xmas_days = days_to_xmas()
-        self.xmas_secs = secs_to_xmas()
-        self._xmas_chk = 0.0
+        # Holiday scenes. sled_p is how far along its route the sleigh is, trail is the sparkle dust behind it.
+        self.init_newyear()
         self.sled_p = 0.0
         self.trail = []
-        self.sky_trail = []
-        self.stars = [[random.uniform(6, W - 6), random.uniform(18, 250), random.uniform(0.5, 1.5),
-                       random.uniform(0, 6.28), random.uniform(0.8, 2.6)] for _ in range(46)]
 
         # Animation values, each one eased towards its target in tick().
         self.t = 0.0
@@ -190,8 +208,35 @@ class Overlay(Painter, QWidget):
         self.land_power = 0.0
         self.land_dust = []
 
-        self.flakes = [self._new_flake(True) for _ in range(self._flake_goal())]
+        self.flakes = [self._new_flake(True) for _ in range(SNOW_FLAKES)]
         self.cap = self._make_cap()
+
+        # Fullscreen hiding. fs_window: what is hogging the screen right now. fs_hidden: WE tucked the panel away, so we
+        # owe it a comeback. fs_monitor: where the panel was last seen.
+        self.hide_fullscreen = cfg["hide_fullscreen"]
+        self.fs_window = self.fs_monitor = None
+        self.fs_hidden = False
+        self.fs_timer = QTimer(self)
+        self.fs_timer.setInterval(700)
+        self.fs_timer.timeout.connect(self.check_fullscreen)
+
+        # Hotkeys are built before the menu, because the menu likes to brag about them.
+        self.hotkeys_on = cfg["hotkeys"]
+        self.hotkeys = Hotkeys({"play": self.play_pause, "next": lambda: self.bridge.cmd("next"),
+                                "prev": lambda: self.bridge.cmd("prev"), "show": self.toggle_visible})
+        self.hotkeys.enable(self.hotkeys_on)
+
+        # Sleep timer: one shot, never saved. Waking up to yesterday's countdown would be rude.
+        self.sleep_minutes = 0
+        self.sleep_timer = QTimer(self)
+        self.sleep_timer.setSingleShot(True)
+        self.sleep_timer.timeout.connect(self.fall_asleep)
+
+        # Right button hold: if this timer survives until it fires, hide. If the button comes up first, open the menu.
+        self.hold_timer = QTimer(self)
+        self.hold_timer.setSingleShot(True)
+        self.hold_timer.timeout.connect(self.hide_panel)
+        self.hold_g = QPointF()
 
         self._build_menu()
         self.timer = QTimer(self)
@@ -204,104 +249,31 @@ class Overlay(Painter, QWidget):
 
         bridge.state.connect(self.on_state)
         bridge.lyrics_ready.connect(self.on_lyrics)
+        bridge.extras_done.connect(self.on_extras)
         bridge.spotify_proc.connect(self.on_spotify_proc)
         volume.changed.connect(self.on_volume)
         volume.level.connect(self.on_level)
 
+    # Which outfit are we wearing? Asked constantly, so it gets a short name.
     @property
     def is_xmas(self):
         return self.design == "christmas"
 
-    # Dec 24 is Christmas Eve, the day the grand scene is on.
     @property
-    def is_eve(self):
-        return self.is_xmas and self.xmas_days == 1
+    def is_ny(self):
+        return self.design == "newyear"
 
-    # In the last CLOCK_HOURS before Christmas the gift tag counts down HH:MM:SS instead of showing days.
+    # Both holiday designs share one layout
     @property
-    def clock_mode(self):
-        return self.is_xmas and 0 < self.xmas_secs <= CLOCK_HOURS * 3600
+    def is_festive(self):
+        return self.is_xmas or self.is_ny
 
-    def _flake_goal(self):
-        return EVE_FLAKES if self.is_eve else SNOW_FLAKES
-
-    # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Menu and tray   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
-
-    # ONE menu serves both the right-click and the tray icon. It needs WindowStaysOnTopHint plus a set_topmost() right after
-    # it opens, otherwise it shows up BEHIND the always-on-top panel. When it closes, the panel is re-raised a moment
-    # later. The two startup ticks get tooltips because they interact: "Open Mini-fy when Spotify starts" can only work if
-    # Mini-fy is already running, so ticking it also registers the Windows startup entry (see _sync_startup).
-    def _build_menu(self):
-        self.menu = m = QMenu()
-        m.setFont(font(15, 400))
-        m.setToolTipsVisible(True)
-        m.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        m.aboutToShow.connect(lambda: QTimer.singleShot(0, lambda: set_topmost(m)))
-        m.aboutToHide.connect(lambda: QTimer.singleShot(80, self.keep_on_top))
-
-        def check(label, on, slot, tip=None):
-            act = QAction(label, m, checkable=True)
-            act.setChecked(on)
-            act.toggled.connect(slot)
-            if tip:
-                act.setToolTip(tip)
-            m.addAction(act)
-            return act
-
-        m.addSection("Panel design")
-        group = QActionGroup(m)
-        self.design_acts = {}
-        for key, label in DESIGN_NAMES.items():
-            act = QAction(label, m, checkable=True)
-            act.setChecked(key == self.design)
-            act.triggered.connect(lambda _=False, k=key: self.set_design(k))
-            group.addAction(act)
-            m.addAction(act)
-            self.design_acts[key] = act
-        m.addSeparator()
-        m.addAction("Open Spotify", open_spotify)
-        m.addAction("Move to top left", lambda: self.set_dock("top-left"))
-        m.addAction("Move to top right", lambda: self.set_dock("top-right"))
-        self.snow_act = check("Snow", self.snow_on, self.set_snow)
-        self.snow_act.setEnabled(self.is_xmas)
-        m.addSeparator()
-        check("Open Mini-fy when Spotify starts", self.auto_open, self.set_auto_open,
-              "The panel slides in when Spotify starts and out when it closes. Keeps Mini-fy running in the tray from login.")
-        check(f"Start {APP_NAME} with Windows", self.autostart, self.set_autostart,
-              "Starts Mini-fy when you log in to Windows.")
-        m.addSeparator()
-        m.addAction("Hide / show", self.toggle_visible)
-        m.addAction("Quit", QApplication.quit)
-
-        self.tray = QSystemTrayIcon(QIcon(LOGO), self)
-        self.tray.setToolTip(APP_NAME)
-        self.tray.setContextMenu(m)
-        self.tray.show()
-
-    def set_snow(self, on):
-        self.snow_on = on
-        save_cfg(snow=on)
-
-    # Both startup ticks are independent settings, and the Windows startup entry is derived from them. Mini-fy has to be
-    # running at login for EITHER of them to do anything: "Start with Windows" needs it to start, and "Open Mini-fy when
-    # Spotify starts" needs it to be there to notice Spotify. So the entry exists when at least one tick is on.
-    def _sync_startup(self):
-        autostart_set(self.autostart or self.auto_open)
-
-    def set_autostart(self, on):
-        self.autostart = on
-        save_cfg(autostart=on)
-        self._sync_startup()
-
-    # Takes effect immediately. Turning it ON while Spotify is already running shows the panel right away. Turning it OFF
-    # while the panel is hidden (it was waiting for Spotify) shows it too, otherwise it would stay invisible with nothing
-    # left that could ever open it except the tray icon.
-    def set_auto_open(self, on):
-        self.auto_open = on
-        save_cfg(auto_open=on)
-        self._sync_startup()
-        if not self.opened and (self.spotify_up if on else True):
-            self.open_panel()
+    # The window is the card plus its margin, times the chosen size. A visible panel is put back on its dock afterwards.
+    def _apply_size(self):
+        self.resize(round((W + 2 * M) * self.scale), round((H + 2 * M) * self.scale))
+        if self.isVisible() and getattr(self, "opened", False):
+            self._stop_motion()
+            self.move(self.dock_window_pos(self.dock, self._dock_screen()).toPoint())
 
     # Copy the current design's coordinates out of LAYOUT. Has to be called again whenever self.design changes. The volume
     # dial is drawn over the cover, so its centre is the centre of the cover rect.
@@ -321,7 +293,7 @@ class Overlay(Painter, QWidget):
         self.design = key
         self._apply_layout()
         save_cfg(design=key)
-        self.snow_act.setEnabled(self.is_xmas)
+        self._sync_effect()
         self.hover_name = self.pressed = None
         self.dragging = self.vol_drag = False
         self.press_g = None
@@ -332,13 +304,11 @@ class Overlay(Painter, QWidget):
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Snow and snow cap   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
     # One flake is [x, y, radius, fall speed, phase, sway frequency, alpha, rotation, rotation speed]. anywhere=True spreads
-    # it over the whole card (used for the first batch), otherwise it starts just above the top edge. On Christmas Eve the
-    # size pool also has big fluffy flakes and everything falls a bit faster.
+    # it over the whole card (used for the first batch), otherwise it starts just above the top edge.
     def _new_flake(self, anywhere=False):
-        eve = self.is_eve
-        r = random.choice((1.2, 1.5, 1.8, 2.2, 2.8, 3.6, 4.4) + ((4.8, 5.4) if eve else ()))
+        r = random.choice((1.2, 1.5, 1.8, 2.2, 2.8, 3.6, 4.4))
         return [random.uniform(0, W), random.uniform(0, H) if anywhere else -8, r,
-                random.uniform(16, 34) * (0.55 + r / 5) * (1.25 if eve else 1), random.uniform(0, 6.28),
+                random.uniform(16, 34) * (0.55 + r / 5), random.uniform(0, 6.28),
                 random.uniform(0.6, 1.6), random.randint(120, 230), random.uniform(0, 6.28), random.uniform(-1, 1)]
 
     # The wavy snow cap on the top edge. Built ONCE with random wave sizes (not every frame), otherwise it would shimmer.
@@ -376,24 +346,26 @@ class Overlay(Painter, QWidget):
     def dock_window_pos(self, dock, scr):
         g = scr.availableGeometry()
         row, col = dock.split("-")
-        x = {"left": g.left() + DOCK_GAP, "right": g.right() + 1 - DOCK_GAP - W,
-             "center": g.left() + (g.width() - W) / 2}[col]
-        y = {"top": g.top() + DOCK_GAP, "bottom": g.bottom() + 1 - DOCK_GAP - H,
-             "middle": g.top() + (g.height() - H) / 2}[row]
-        return QPointF(x - M, y - M)
+        w, h = W * self.scale, H * self.scale
+        x = {"left": g.left() + DOCK_GAP, "right": g.right() + 1 - DOCK_GAP - w,
+             "center": g.left() + (g.width() - w) / 2}[col]
+        y = {"top": g.top() + DOCK_GAP, "bottom": g.bottom() + 1 - DOCK_GAP - h,
+             "middle": g.top() + (g.height() - h) / 2}[row]
+        return QPointF(x - M * self.scale, y - M * self.scale)
 
     # Where the middle of the CARD currently is, in global coordinates. While the panel is being dragged the float position
     # is the truth, otherwise the real window position is.
     def _card_center(self):
         origin = self.pos_f if (self.moving or self.spring is not None or self.throw is not None) else QPointF(self.pos())
-        return QPointF(origin.x() + M + W / 2, origin.y() + M + H / 2)
+        return origin + QPointF(M + W / 2, M + H / 2) * self.scale
 
     # The dock whose docked card centre is closest to a point. Because it measures real distances, a drop in the middle of
     # the screen simply picks the nearest edge, and a drop near a corner picks that corner.
     def nearest_dock(self, pt, scr):
         def dist2(d):
             o = self.dock_window_pos(d, scr)
-            return (o.x() + M + W / 2 - pt.x()) ** 2 + (o.y() + M + H / 2 - pt.y()) ** 2
+            d_center = o + QPointF(M + W / 2, M + H / 2) * self.scale
+            return (d_center.x() - pt.x()) ** 2 + (d_center.y() - pt.y()) ** 2
         return min(DOCKS, key=dist2)
 
     # Allowed range for the window position, so the CARD can never leave the usable area of the screens. It is the union of
@@ -402,7 +374,8 @@ class Overlay(Painter, QWidget):
         r = QRect()
         for s in QApplication.screens():
             r = r.united(s.availableGeometry())
-        return r.left() - M, r.top() - M, r.right() + 1 - W - M, r.bottom() + 1 - H - M
+        m, s = M * self.scale, self.scale
+        return r.left() - m, r.top() - m, r.right() + 1 - W * s - m, r.bottom() + 1 - H * s - m
 
     # Where the window is parked for a dock when it is "closed": just outside the screen edge the dock is nearest to
     # (top docks above the screen, bottom docks below it, the two middle docks to the left / right). target is the docked
@@ -415,7 +388,7 @@ class Overlay(Painter, QWidget):
         return QPoint(target.x(), g.bottom() + 1 if row == "bottom" else g.top() - self.height())
 
     # Move to another dock. The dock, its side and its monitor are saved. If the panel is on screen it glides there on the
-    # spring: after a drop (keep_vel=True) with the release speed and the SNAP stiffness, otherwise (menu, arrow,
+    # spring: after a drop (keep_vel=True) with the release speed and the SNAP stiffness, otherwise (menu,
     # double-click) from a standstill with the softer GLIDE stiffness. If it is already (almost) there nothing moves, it
     # simply stays where it is. A hidden panel just remembers the dock for the next time it opens.
     def set_dock(self, dock, scr=None, keep_vel=False):
@@ -446,13 +419,6 @@ class Overlay(Painter, QWidget):
         mid = scr.availableGeometry().center().x()
         side = self.side if abs(c.x() - mid) < 4 else ("left" if c.x() < mid else "right")
         self.set_dock(f"top-{'right' if side == 'left' else 'left'}", scr)
-
-    # The arrow button: mirror the panel to the other side but stay in the same row, so a panel parked at the bottom stays at
-    # the bottom. A centered dock has no mirror image, so it goes to the corner opposite to the last known side.
-    def flip_side(self):
-        row, col = self.dock.split("-")
-        new = ("left" if self.side == "right" else "right") if col == "center" else ("left" if col == "right" else "right")
-        self.set_dock(f"{row}-{new}")
 
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Window motion   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
@@ -531,8 +497,53 @@ class Overlay(Painter, QWidget):
         out = self.offscreen_pos(self.dock, self._dock_screen(), QPoint(self.x(), self.y()))
         self.slide_to(out, 450, QEasingCurve.Type.InBack, self.hide)
 
+    # Pressing show / hide is a direct order, so fullscreen logic stays out of it.
     def toggle_visible(self):
+        self.fs_hidden = False
         self.close_panel() if self.opened else self.open_panel()
+
+    # The two one-way versions of show / hide, also direct orders. Hiding twice or showing twice does no harm.
+    def hide_panel(self):
+        self.fs_hidden = False
+        if self.opened:
+            self.close_panel()
+
+    # The other one-way door: bring the panel back.
+    def show_panel(self):
+        self.fs_hidden = False
+        if self.opened:
+            self.keep_on_top()
+        else:
+            self.open_panel()
+
+    # A left click (or double-click) on the tray icon means "come back, all is forgiven". Right-click stays the menu.
+    def on_tray(self, reason):
+        R = QSystemTrayIcon.ActivationReason
+        if reason in (R.Trigger, R.DoubleClick):
+            self.show_panel()
+
+    # Shared by the panel button and the hotkey. Flip the icon first, ask Spotify second.
+    def play_pause(self):
+        self.playing = not self.playing
+        self.opt_until = time.time() + 1.0
+        self.bridge.cmd("toggle")
+
+    # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Fullscreen manners   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
+
+    # Only the MOMENT fullscreen starts or ends matters. If you summon the panel in the middle of a movie, it stays,
+    # no whack-a-mole. And a panel you hid yourself stays hidden afterwards.
+    # Get clingy here and the user bails mid-mission.
+    def check_fullscreen(self):
+        if self.opened and self.isVisible():
+            self.fs_monitor = monitor_of(int(self.winId()))
+        was = self.fs_window
+        self.fs_window = fullscreen_window(self.fs_monitor, was)
+        if self.fs_window and not was and self.opened and not self.moving:
+            self.fs_hidden = True
+            self.close_panel()
+        elif was and not self.fs_window and self.fs_hidden:
+            self.fs_hidden = False
+            self.open_panel()
 
     # Spotify started or closed. Only acts when "Open Mini-fy when Spotify starts" is on. The same state coming in twice is
     # ignored, so the panel does not re-slide on every poll.
@@ -540,12 +551,21 @@ class Overlay(Painter, QWidget):
         if running == self.spotify_up:
             return
         self.spotify_up = running
-        if self.auto_open:
-            self.open_panel() if running else self.close_panel()
+        if not self.auto_open:
+            return
+        # Spotify showing up mid-movie waits its turn.
+        if running and self.fs_window:
+            self.fs_hidden = True
+        elif running:
+            self.open_panel()
+        else:
+            self.fs_hidden = False
+            self.close_panel()
 
-    # Re-assert always-on-top, but NOT while the menu is open: re-raising the panel then buried the menu before.
+    # Re-assert always-on-top, but NOT while the menu or the lyrics list is open: re-raising the panel then buries it.
+    # TIL: without this, the menu hides behind the panel.
     def keep_on_top(self):
-        if self.isVisible() and not self.menu.isVisible():
+        if self.isVisible() and not (self.menu.isVisible() or self.lyric_popup.isVisible()):
             set_topmost(self)
 
     # Starts the timers. With "Open Mini-fy when Spotify starts" on, the panel waits for on_spotify_proc() instead of
@@ -554,6 +574,8 @@ class Overlay(Painter, QWidget):
     def start(self):
         self.timer.start()
         self.top_timer.start()
+        if self.hide_fullscreen:
+            self.fs_timer.start()
         if autostart_enabled():
             self._sync_startup()
         if not self.auto_open:
@@ -573,6 +595,7 @@ class Overlay(Painter, QWidget):
             self.ppos = self.dur = 0
             self.lyr_status = "idle"
             self.lyr_t, self.lyr_s = [], []
+            self.lyr_versions, self.lyr_shown = [], None
             return
         self.active = True
         if d["key"] != self.key:
@@ -587,6 +610,8 @@ class Overlay(Painter, QWidget):
             self.lyr_status = "loading"
             self.lyr_pos = -1.0
             self.lyr_idx = -2
+            self.lyr_offset = 0.0
+            self.lyr_versions, self.lyr_shown, self.lyr_pick = [], None, None
             self.bridge.fetch_lyrics(self.key, d["title"] or "", d["artist"] or "", d["album"] or "", d["dur"])
         th = d.get("thumb")
         if th is not None:
@@ -619,9 +644,27 @@ class Overlay(Painter, QWidget):
         self.bg_cur = QPixmap.fromImage(img.scaled(10, 10, ignore, smooth).scaled(60, 55, ignore, smooth))
 
     # Lyrics results for a song that is no longer playing are ignored, the key tells which song they belong to.
-    def on_lyrics(self, key, times, texts, status):
+    def on_lyrics(self, key, versions, status):
         if key == self.key:
-            self.lyr_t, self.lyr_s, self.lyr_status = times, texts, status
+            self.lyr_versions, self.lyr_status = versions, status
+            self.show_lyrics()
+
+    # Put the chosen version on the panel. Unsynced lyrics get estimated times: the lines are spread over the song,
+    # leaving a little room for the intro and outro.
+    def show_lyrics(self):
+        v = self.lyr_shown = lyrics.choose(self.lyr_versions, self.lyr_pick, self.romanize_on)
+        if not v:
+            self.lyr_t, self.lyr_s = [], []
+            return
+        times, texts = v["times"], v["texts"]
+        if not v["synced"]:
+            dur = self.dur or 180
+            times = [dur * (0.07 + 0.86 * i / len(texts)) for i in range(len(texts))]
+        if (times, texts) != (self.lyr_t, self.lyr_s):
+            self.lyr_t, self.lyr_s = times, texts
+            # jump to the current line instead of scrolling through the whole song
+            self.lyr_idx = bisect.bisect_right(times, self.ppos + 0.25 + self.lyr_offset) - 1
+            self.lyr_pos = float(self.lyr_idx)
 
     # Volume reported by the audio thread. Skipped while vol_lock is active (that is our own change echoing back). A
     # change that came from OUTSIDE Mini-fy must show up twice in a row before it is believed, which filters flicker, and
@@ -703,6 +746,7 @@ class Overlay(Painter, QWidget):
         self.volume.set_volume(v)
         self._flash_dial()
 
+    # Shh. Or un-shh. The dial pops up so you can see which.
     def toggle_mute(self):
         self.muted = not self.muted
         self.volume.set_mute(self.muted)
@@ -719,15 +763,6 @@ class Overlay(Painter, QWidget):
         e.accept()
 
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Tick (every 16 ms)   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
-
-    # Where the sleigh should be on its route (0..1) for the current date. In the last 48 hours it follows the clock
-    # continuously, using a formula that gives the same value as the per-day one at midnight, so there is no jump when
-    # the clock mode starts.
-    def sled_target(self):
-        d = self.xmas_days
-        if self.clock_mode:
-            return clamp((24 - self.xmas_secs / 86400.0) / 24.0)
-        return 0.0 if d > 24 else (1.0 if d <= 0 else (24 - d) / 24.0)
 
     # The main loop. The order matters: move all animation values first and call update() last. k(s) is a frame-rate
     # independent "ease towards the target" factor (bigger s = snappier), so the animations look the same at any frame
@@ -776,7 +811,7 @@ class Overlay(Painter, QWidget):
         # Lyrics scroll: lyr_pos chases the index of the current line, and line_pop is the little bump when a new line
         # becomes current.
         if self.lyr_t:
-            idx = bisect.bisect_right(self.lyr_t, self.ppos + 0.25) - 1
+            idx = bisect.bisect_right(self.lyr_t, self.ppos + 0.25 + self.lyr_offset) - 1
             if idx != self.lyr_idx:
                 self.lyr_idx = idx
                 self.line_pop = 1.0
@@ -784,7 +819,9 @@ class Overlay(Painter, QWidget):
         self.line_pop = max(0.0, self.line_pop - dt * 3.2)
 
         if self.is_xmas:
-            self._tick_xmas(dt, now, k)
+            self._tick_xmas(dt, k)
+        elif self.is_ny:
+            self.tick_newyear(dt)
         for r in self.ripples:
             r[1] += dt * 1.8
         self.ripples = [r for r in self.ripples if r[1] < 1]
@@ -880,46 +917,21 @@ class Overlay(Painter, QWidget):
     def land_edges(self):
         return [e for e in self.dock.split("-") if e not in ("middle", "center")]
 
-    # Christmas only (skipped on 2K Player to save CPU): the date check, the sleigh flight, the sparkle trail and the
-    # snow. Christmas Eve adds the blizzard and Santa's fly-by. The date is checked once a second normally but ten times a
-    # second in the last 48 hours, so the clock digits flip right on time.
-    def _tick_xmas(self, dt, now, k):
-        if now - self._xmas_chk > (0.1 if 0 < self.xmas_days <= 2 else 1.0):
-            self._xmas_chk = now
-            self.xmas_days = days_to_xmas()
-            self.xmas_secs = secs_to_xmas()
-        gap = self.sled_target() - self.sled_p
+    # Christmas only (skipped on 2K Player to save CPU): the sleigh flight, the sparkle trail and the snow.
+    def _tick_xmas(self, dt, k):
+        gap = 1 - self.sled_p
         self.sled_p += gap * k(1.3)
-        if self.xmas_days >= 0:
-            sx, sy, _ = self.arc_pt(clamp(self.sled_p))
-            if random.random() < dt * (10 + 60 * min(1.0, abs(gap) * 8)):
-                self.trail.append([sx - 8, sy - 3, random.uniform(-26, -8), random.uniform(-8, 12), 0.0,
-                                   random.uniform(0.6, 1.3), random.uniform(1.2, 2.6),
-                                   random.choice((GOLD, QColor(255, 255, 255), GOLD, GREEN))])
+        sx, sy, _ = self.arc_pt(clamp(self.sled_p))
+        if random.random() < dt * (10 + 60 * min(1.0, abs(gap) * 8)):
+            self.trail.append([sx - 8, sy - 3, random.uniform(-26, -8), random.uniform(-8, 12), 0.0,
+                               random.uniform(0.6, 1.3), random.uniform(1.2, 2.6),
+                               random.choice((GOLD, QColor(255, 255, 255), GOLD, GREEN))])
         self._step_sparks(self.trail, dt, 80)
-
-        # Eve only: sparkle dust falling off Santa's team while it crosses the card. It is drawn BEHIND the UI.
-        if self.is_eve:
-            fly = self.fly_pt()
-            if fly and random.random() < dt * 90:
-                fx, fy, _ = fly
-                self.sky_trail.append([fx - 26 + random.uniform(-4, 4), fy + random.uniform(-4, 6), random.uniform(-30, -10),
-                                       random.uniform(-6, 16), 0.0, random.uniform(0.7, 1.5), random.uniform(1.2, 2.8),
-                                       random.choice((GOLD, QColor(255, 255, 255), GOLD, RED, GREEN))])
-        self._step_sparks(self.sky_trail, dt, 120)
         if not self.snow_on:
             return
 
-        # Snow. Eve starts light and builds up into the blizzard, three new flakes per frame. Every flake sways, drifts with
-        # the wind (gustier on Eve), gets shoved away from the mouse pointer and wraps around the sides.
-        goal = self._flake_goal()
-        if len(self.flakes) < goal:
-            self.flakes += [self._new_flake() for _ in range(min(3, goal - len(self.flakes)))]
-        elif len(self.flakes) > goal:
-            del self.flakes[goal:]
+        # Snow. Every flake sways, drifts with the wind, gets shoved away from the mouse pointer and wraps around the sides.
         wind = math.sin(self.t * 0.3) * 12
-        if self.is_eve:
-            wind = math.sin(self.t * 0.3) * 20 + math.sin(self.t * 0.9 + 1) * 9
         for f in self.flakes:
             f[1] += f[3] * dt
             f[0] += (math.sin(self.t * f[5] + f[4]) * 14 + wind) * dt * (0.5 + f[2] / 4)
@@ -950,22 +962,11 @@ class Overlay(Painter, QWidget):
             tr[3] += 14 * dt
         lst[:] = [tr for tr in lst if tr[4] < tr[5]][-cap:]
 
-    # Eve only: Santa's team crosses the card every FLY_EVERY seconds. Returns (x, y, angle) while it is on stage and None
-    # while it is off. The path climbs from lower-left to upper-right with a small bounce, the angle is the tangent.
-    def fly_pt(self):
-        ph = self.t % FLY_EVERY
-        if ph > FLY_SECS:
-            return None
-        u = ph / FLY_SECS
-        dy = -58 + 81 * math.cos(u * 9)
-        dx = W + 160
-        return -80 + dx * u, 108 - 58 * u + 9 * math.sin(u * 9), math.degrees(math.atan2(dy, dx))
-
     # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Mouse input   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
     # Mouse position in CARD coordinates (window minus the margin M). Every hit test uses this.
     def _pt(self, e):
-        return QPointF(e.position().x() - M, e.position().y() - M)
+        return e.position() / self.scale - QPointF(M, M)
 
     # Which button is under this point, if any. Each button gets 6 px of slack so the small ones are easy to hit.
     def _hit(self, pt):
@@ -979,23 +980,35 @@ class Overlay(Painter, QWidget):
         return (pt is not None and self.prog_y - 16 <= pt.y() <= self.prog_y + 16
                 and self.prog_x0 - 10 <= pt.x() <= self.prog_x1 + 10)
 
+    # Where on the progress bar is the pointer, translated into seconds of song.
     def _prog_value(self, pt):
         return clamp((pt.x() - self.prog_x0) / (self.prog_x1 - self.prog_x0)) * self.dur
 
+    # The dial only counts as there once it is more than half faded in. Ghosts cannot be clicked.
     def _on_dial(self, pt):
         return self.hud > 0.5 and self._in_art(pt)
 
+    # The lyrics box, one spot for the painters and the mouse
+    def lyric_rect(self):
+        return QRectF(14, 268, W - 28, 68) if self.is_festive else QRectF(20, 286, W - 40, 58)
+
+    # Is the pointer on the lyrics, with nothing more important on top of them?
+    def _on_lyrics_box(self, pt):
+        return (pt is not None and self.active and not self._on_dial(pt) and not self._hit(pt)
+                and not self._in_prog(pt) and self.lyric_rect().contains(pt))
+
     # "Empty space" is everything that is not a button, the progress bar or the open dial. Clicking it makes a ripple,
-    # dragging it moves the whole panel and double-clicking it sends the panel to the opposite top corner.
+    # dragging it moves the whole panel and double-clicking it sends the panel to the opposite top corner. The lyrics
+    # box counts too, it just opens its list on a plain click.
     def _is_empty(self, pt):
         return not (self._hit(pt) or self._in_prog(pt) or self._on_dial(pt))
 
-    # Cursor: closed hand while the panel is being dragged, pointing hand over buttons, the bar and the open dial (also
-    # while seeking / for 1 second after scrolling), arrow everywhere else. It runs every tick, so setCursor is only
-    # called when the shape really changes.
+    # Cursor: closed hand while the panel is being dragged, pointing hand over buttons, the bar, the lyrics and the open
+    # dial (also while seeking / for 1 second after scrolling), arrow everywhere else. It runs every tick, so setCursor
+    # is only called when the shape really changes.
     def _update_cursor(self):
         hand = bool(self.hover_name or self.dragging or self._in_prog(self.mouse) or self.vol_drag
-                    or self.t < self.wheel_until or self._on_dial(self.mouse))
+                    or self.t < self.wheel_until or self._on_dial(self.mouse) or self._on_lyrics_box(self.mouse))
         if self.moving:
             shape = Qt.CursorShape.ClosedHandCursor
         else:
@@ -1030,6 +1043,7 @@ class Overlay(Painter, QWidget):
     # Let go. The release speed is projected THROW_TIME seconds ahead (capped), the closest dock to THAT point is chosen and
     # the spring takes over with the same speed, so the panel keeps flying in the direction it was thrown, and glides
     # into the dock without bouncing.
+    # Physics, more or less. Don't show a physicist.
     def _end_drag(self):
         self.moving = False
         speed = math.hypot(self.vel.x(), self.vel.y())
@@ -1050,6 +1064,7 @@ class Overlay(Painter, QWidget):
     # Turn a drop into one curve: out to the peak (the dock, or a bit past it on the edges that bounce), then back. An
     # edge the card was released close to does not bounce. The start speed is never pointed away from the peak, so the
     # panel cannot wind up, and never so high that it would overshoot further than the peak.
+    # Took forever to get right. Touch it and you own it.
     def _start_throw(self, start, v0, tgt, speed):
         scr = self._dock_screen()
         full, free = scr.geometry(), scr.availableGeometry()
@@ -1110,6 +1125,9 @@ class Overlay(Painter, QWidget):
         self.mouse = self._pt(e)
         self.hover_name = self._hit(self.mouse)
         g = e.globalPosition()
+        # Mouse wandered off, so not a hold.
+        if math.hypot(g.x() - self.hold_g.x(), g.y() - self.hold_g.y()) > DRAG_SLOP:
+            self.hold_timer.stop()
         if self.press_g is not None and not self.moving:
             if math.hypot(g.x() - self.press_g.x(), g.y() - self.press_g.y()) > DRAG_SLOP:
                 self._begin_drag(self.press_g)
@@ -1121,6 +1139,7 @@ class Overlay(Painter, QWidget):
             self.set_volume(self._dial_value(self.mouse))
         self._update_cursor()
 
+    # Pointer left the building: forget the hover and put the cursor back.
     def leaveEvent(self, e):
         self.mouse = self.hover_name = None
         self._update_cursor()
@@ -1130,21 +1149,25 @@ class Overlay(Painter, QWidget):
     # clicks on next / prev would get eaten.
     def mouseDoubleClickEvent(self, e):
         pt = self._pt(e)
-        if e.button() == Qt.MouseButton.LeftButton and self._is_empty(pt):
+        if e.button() == Qt.MouseButton.LeftButton and self._is_empty(pt) and not self.locked:
             self.press_g = None
             self._tap(pt)
             self.go_opposite()
         else:
             self.mousePressEvent(e)
 
-    # Press order: the open dial first (it covers the cover), then the buttons, then the progress bar, and what is left is
-    # empty space. On empty space the ripple starts and the press is remembered (press_g) so mouseMoveEvent can turn it
-    # into a drag.
+    # Press order: the open dial first (it covers the cover), then the buttons, then the progress bar, and what is left
+    # is empty space. On empty space the ripple starts and the press is remembered (press_g) so mouseMoveEvent can turn
+    # it into a drag. A press on the lyrics is noted as well, in case it turns out to be a click.
     def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.RightButton:
+            self.hold_g = e.globalPosition()
+            self.hold_timer.start(HOLD_HIDE_MS)
         if e.button() != Qt.MouseButton.LeftButton:
             return
         pt = self._pt(e)
         n = self._hit(pt)
+        self.press_lyrics = self._on_lyrics_box(pt)
         if self._on_dial(pt):
             if math.hypot(pt.x() - self.hud_c.x(), pt.y() - self.hud_c.y()) < 15:
                 self.toggle_mute()
@@ -1160,14 +1183,21 @@ class Overlay(Painter, QWidget):
                 self.ppos = self._prog_value(pt)
         else:
             self._tap(pt)
-            self.press_g = QPointF(e.globalPosition())
+            self.press_g = None if self.locked else QPointF(e.globalPosition())
 
-    # Buttons fire on RELEASE, and only if the pointer is still on the same button, so pressing a button and sliding away
-    # cancels it. Releasing after a panel drag hands over to _end_drag instead.
+    # Buttons fire on RELEASE, and only if the pointer is still on the same button, so pressing a button and sliding
+    # away cancels it. Releasing after a panel drag hands over to _end_drag instead. A clean click on the lyrics opens
+    # the version list.
     def mouseReleaseEvent(self, e):
+        # Timer still ticking means it was a quick right-click: menu time.
+        if e.button() == Qt.MouseButton.RightButton and self.hold_timer.isActive():
+            self.hold_timer.stop()
+            self.menu.popup(e.globalPosition().toPoint())
+            set_topmost(self.menu)
         if e.button() != Qt.MouseButton.LeftButton:
             return
         self.press_g = None
+        clicked_lyrics, self.press_lyrics = self.press_lyrics, False
         if self.moving:
             self._end_drag()
             return
@@ -1178,20 +1208,21 @@ class Overlay(Painter, QWidget):
         if self.dragging:
             self.dragging = False
             self.bridge.cmd("seek", self._prog_value(pt))
+        # a click, not a drag: the box still moves the panel like any empty spot
+        if clicked_lyrics and self._on_lyrics_box(pt):
+            self.show_lyric_popup(e.globalPosition().toPoint())
+            return
         n, self.pressed = self.pressed, None
         if n and n == self._hit(pt):
             if n == "play":
-                self.playing = not self.playing
-                self.opt_until = time.time() + 1.0
-                self.bridge.cmd("toggle")
+                self.play_pause()
             elif n in ("next", "prev"):
                 self.bridge.cmd(n)
             elif n == "vol":
                 self.toggle_mute()
-            elif n == "side":
-                self.flip_side()
+            elif n == "menu":
+                self.show_menu()
 
-    # popup() and not exec(): exec() blocks, and the menu would end up underneath the always-on-top panel.
+    # Qt's own "context menu please" is swallowed on purpose. The release handler above decides between menu and hide.
     def contextMenuEvent(self, e):
-        self.menu.popup(e.globalPos())
-        set_topmost(self.menu)
+        e.accept()

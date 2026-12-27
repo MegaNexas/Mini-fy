@@ -6,7 +6,7 @@ import os
 
 # The version is also sent to LRCLIB as the User-Agent, so bump it here and nowhere else.
 APP_NAME = "Mini-fy"
-VERSION = "1.1.00"
+VERSION = "1.2.00"
 
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Paths   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
@@ -31,11 +31,16 @@ LOG = os.path.join(HOME, ".minify_error.log")
 #                         and "screen" is the monitor name the dock belongs to (None = primary monitor).
 #   autostart: the "Start Mini-fy with Windows" tick. None means "never saved", then the overlay reads the real Windows
 #              startup entry once so people updating from 1.0.x keep their choice.
-DEFAULTS = {"side": "right", "dock": None, "screen": None, "snow": True, "auto_open": True, "autostart": None,
-            "design": "christmas"}
+#   hotkeys / hide_fullscreen: both start OFF. Opt-in only, no surprise key stealing and no vanishing acts.
+#   romanize: the sing-along switch. Off until you ask, so nobody's kanji gets rearranged behind their back.
+DEFAULTS = {"side": "right", "dock": None, "screen": None, "snow": True, "fireworks": True, "fireworks_mode": "show", "auto_open": True, "autostart": None,
+            "design": "newyear", "scale": 1.0, "opacity": 100, "locked": False,
+            "hotkeys": False, "hide_fullscreen": False,
+            "romanize": False}
 
 
 # Read the settings file and lay it over the defaults. A missing or broken file is not an error, it just means defaults.
+# Someone will hand-edit this JSON. Probably me.
 def load_cfg():
     try:
         with open(CONFIG) as f:

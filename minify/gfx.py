@@ -1,10 +1,10 @@
-"""Shared drawing bits: palette, per-design layout, fonts, the Christmas clock and a few tiny paint helpers."""
+"""Shared drawing bits: palette, per-design layout, fonts, the fakeable clock and a few tiny paint helpers."""
 import math
 import os
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
-from PyQt6.QtCore import Qt, QPointF, QRectF
-from PyQt6.QtGui import QBrush, QColor, QFont, QFontDatabase, QPainterPath, QPen, QPolygonF, QRadialGradient
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontDatabase, QPainterPath, QPen, QPolygonF, QRadialGradient
 
 from .config import FONT_DIR
 
@@ -31,8 +31,8 @@ RED, GREEN, GOLD = QColor(230, 57, 70), QColor(46, 196, 110), QColor(255, 200, 8
 XMAS = [RED, GREEN, GOLD, QColor(90, 170, 255)]
 NEUTRAL = QColor(104, 118, 150)
 
-# The sleigh route of the countdown: x start / x end, base y and the height of the arc. TREE_X is the little tree that
-# sits at the end of the route.
+# The sleigh route: x start / x end, base y and the height of the arc. TREE_X is the little tree that sits at the end of
+# the route.
 ARC_X0, ARC_X1, ARC_Y, ARC_A = 254.0, 316.0, 145.0, 17.0
 TREE_X = 350.0
 
@@ -47,11 +47,14 @@ def _layout(art, art_r, prog_x, prog_y, btn_y, dx, play_r, side, hud_r):
     return dict(art=art, art_r=art_r, prog=(prog_x, W - prog_x, prog_y), hud_r=hud_r, btns={
         "prev": (QPointF(c - dx, btn_y), 18), "play": (QPointF(c, btn_y), play_r),
         "next": (QPointF(c + dx, btn_y), 18), "vol": (QPointF(44, btn_y), 16),
-        "side": (QPointF(*side), 12)})
+        "menu": (QPointF(*side), 12)})
 
 
+# Both holiday designs share one layout
+_HOLIDAY = _layout(QRectF(18, 56, 96, 96), 14, 18.0, 176.0, 236, 74, 27, (W - 28, 36), 37.0)
 LAYOUT = {
-    "christmas": _layout(QRectF(18, 56, 96, 96), 14, 18.0, 176.0, 236, 74, 27, (W - 28, 36), 37.0),
+    "christmas": _HOLIDAY,
+    "newyear": _HOLIDAY,
     "regular": _layout(QRectF((W - 112) / 2, 22, 112, 112), 20, 36.0, 208.0, 252, 70, 26, (W - 26, 26), 40.0),
 }
 
@@ -164,12 +167,10 @@ def star_poly(cx, cy, ro, ri, n=5):
                       for i in range(n * 2)])
 
 
-# -_-_-_-_-_-_-_-_-_-_-_-_-_-   Christmas clock   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
+# -_-_-_-_-_-_-_-_-_-_-_-_-_-   Clock   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
 
-# Everything Christmas reads the time through clock_now(), never datetime.now() directly. That is what lets the
-# --date=... start option fake the date to preview the countdown clock and the Christmas Eve scene any day of the year.
-# CLOCK_HOURS is how long before Dec 25 00:00 the gift tag switches from "N DAYS" to a live HH:MM:SS.
-CLOCK_HOURS = 48
+# The holiday scenes read the time through clock_now(), never datetime.now() directly. That is what lets the --date=...
+# start option fake the date to preview the New Year countdown and fireworks any day of the year.
 _clock_shift = timedelta(0)
 
 
@@ -181,19 +182,6 @@ def set_fake_now(dt):
 
 def clock_now():
     return datetime.now() + _clock_shift
-
-
-# Days until Dec 25 of THIS year, negative after Christmas (the scene then says "happy holidays"). Exactly 1 means it is
-# Dec 24, Christmas Eve, which is what switches the grand Eve scene on.
-def days_to_xmas():
-    today = clock_now().date()
-    return (date(today.year, 12, 25) - today).days
-
-
-# Seconds until Dec 25 00:00 local time, negative once Christmas Day has started.
-def secs_to_xmas():
-    n = clock_now()
-    return (datetime(n.year, 12, 25) - n).total_seconds()
 
 
 # -_-_-_-_-_-_-_-_-_-_-_-_-_-   Bell icon   _-_-_-_-_-_-_-_-_-_-_-_-_-_-_-
